@@ -1,0 +1,18 @@
+:root { color-scheme:dark; font:16px "Segoe UI","Microsoft YaHei",sans-serif; background:#14181f; color:#f1f4f6 }
+* { box-sizing:border-box }
+body { margin:auto; max-width:1120px; padding:28px clamp(16px,4vw,52px) }
+header,.options,.row,label { display:flex; align-items:center; gap:12px }
+header { border-bottom:1px solid #37414e; padding-bottom:18px }
+h1 { font-size:24px; margin:0 } header span,#status { color:#b0c2ca }
+section { margin:22px 0; background:#1e252e; padding:clamp(14px,3vw,28px); border-radius:12px }
+h2 { font-size:19px; margin:0 0 18px }
+.row,.options { flex-wrap:wrap; margin:14px 0 }
+label { gap:6px; font-size:14px }
+button,.button,select,input[type=number] { font:inherit; border:1px solid #546270; border-radius:6px; padding:8px 12px; background:#303c49; color:inherit }
+button,.button { cursor:pointer; text-decoration:none }
+.primary { color:#092622; background:#89ddd0; border-color:#89ddd0; font-weight:600 }
+button:disabled { opacity:.5; cursor:default }
+input[type=number] { width:92px }
+canvas,video { display:block; margin:auto; max-width:100%; max-height:60vh; width:auto; height:auto; background:#101114 }
+canvas { touch-action:none; cursor:crosshair }
+[hidden] { display:none !important }

@@ -5,7 +5,7 @@
 <h1 align="center">简录 JianLu</h1>
 
 <p align="center">
-  一个所见即所得的 macOS 录屏与截图工具 · A WYSIWYG screen recorder and screenshot tool for macOS
+  适用于 macOS 和 Windows 的录屏与截图工具 · A screen recorder and screenshot tool for macOS and Windows
 </p>
 
 <p align="center">
@@ -24,7 +24,25 @@
 JianLu turns *record → annotate → zoom → trim → export* into one flow, built around a single rule:
 **what you see while recording is exactly what the exported video shows.**
 
-## 主要功能 · Features
+## Windows 便携版 · Windows portable
+
+在 Windows 10/11 x64 上双击 `JianLu-Windows-x64.exe`。便携版使用已安装的新版 Microsoft Edge 打开独立窗口。界面资源内嵌在程序中，视频和截图在本机处理。关闭全部简录窗口后，本机服务会在约一分钟后退出。
+
+- **录屏**：选择「屏幕或窗口」，按需勾选麦克风、共享音频或摄像头，再点「打开录制预览」。在 Edge 选择器中指定采集来源。共享音频取决于来源及选择器中的授权。也可以选「仅摄像头」录制出镜视频。
+- **取景与标注**：在预览中框选录制区域，或使用画笔、高亮、箭头、图形、文字和马赛克。点击放大工具可切换局部 2× 放大。标注和缩放在简录的预览窗口操作，预览合成的画面即为录制画面。捕获整屏时可将简录移到另一显示器，避免录入自身。
+- **截图**：点击「截取静止画面」，确认来源后首帧即定格。可框选、标注并保存 PNG。
+- **导出**：结束录制后可回放、保存原片，或输入起点和终点导出连续选段。选段按播放速度生成。视频优先使用 MP4，编码器不支持时使用 WebM。录制结果暂存在内存中，请在关闭窗口或录下一段前保存。
+- **开机自启动**：解压到固定文件夹后，在「启动设置」中勾选「开机时自动启动简录」。登录当前 Windows 账户后就会打开简录；取消勾选即可移除启动项。移动程序后请在新位置重新勾选。
+- **平台范围**：Windows 版目前提供中文界面、可调位置和大小的摄像头叠加框，以及连续选段导出。下文功能表和快捷键表描述 macOS 版；全局快捷键、虚拟背景、美颜和多段时间线当前仅在 macOS 版提供。
+
+开发者可安装 Go 1.22 或以上版本，在项目根目录运行 `powershell -NoProfile -File .\windows\build.ps1`。输出为 `dist\JianLu-Windows-x64.exe`。也可从 Linux 或 macOS 交叉构建：
+
+```sh
+mkdir -p dist
+(cd windows && CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="-s -w -H=windowsgui" -o ../dist/JianLu-Windows-x64.exe .)
+```
+
+## macOS 主要功能 · macOS features
 
 | | 中文 | English |
 |---|---|---|

@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>简录 JianLu</title>
+<link rel="icon" href="icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header><img src="icon.png" width="38" height="38" alt=""><h1>简录</h1><span>JianLu</span></header>
+<main>
+<details id="startupSettings"><summary>启动设置</summary><div class="row"><label><input id="loginItem" type="checkbox" disabled>开机时自动启动简录</label></div><p id="loginMessage" role="status"></p></details>
+<section id="setup">
+<h2>采集来源</h2>
+<div class="options"><label>画面<select id="source"><option value="screen">屏幕或窗口</option><option value="camera">仅摄像头</option></select></label>
+<label><input id="bubble" type="checkbox">叠加摄像头</label><label><input id="mic" type="checkbox">麦克风</label><label><input id="systemAudio" type="checkbox">共享音频</label></div>
+<details><summary>输入设备</summary><div class="row"><label>摄像头<select id="videoDevice"><option value="">系统默认</option></select></label><label>麦克风<select id="audioDevice"><option value="">系统默认</option></select></label><button id="devices">刷新设备列表</button></div></details>
+<div class="row"><button class="primary" id="prepare">打开录制预览</button><button id="snapshot">截取静止画面</button></div>
+</section>
+<section id="studio" hidden>
+<h2 id="modeTitle">录制预览</h2>
+<div class="row"><label>预览工具<select id="tool"><option value="none">查看</option><option value="crop">框选区域</option><option value="pen">画笔</option><option value="highlight">高亮</option><option value="line">直线</option><option value="arrow">箭头</option><option value="rect">矩形</option><option value="ellipse">椭圆</option><option value="text">文字</option><option value="mosaic">马赛克</option><option value="zoom">点击放大 2×</option></select></label>
+<label>笔色 <input type="color" id="ink" value="#ff4141"></label><label id="textLabel" hidden>文字<input id="caption" maxlength="160"></label><button id="undo">撤销标注</button><button id="redo">重做</button><button id="reset">恢复全画面</button></div>
+<div class="row" id="cameraOptions" hidden><label>人像框<select id="frameShape"><option value="circle">圆形</option><option value="square">方形</option><option value="round">圆角</option></select></label><label>位置<select id="corner"><option value="br">右下</option><option value="bl">左下</option><option value="tr">右上</option><option value="tl">左上</option></select></label><label>大小<input type="range" id="frameSize" min="8" max="32" value="13"></label></div>
+<canvas id="preview" aria-label="在预览上拖动以框选或标注"></canvas>
+<div class="row"><button class="primary" id="record">开始录制</button><button id="pause" hidden>暂停</button><button id="stop" hidden>结束录制</button><button class="primary" id="saveShot" hidden>保存 PNG</button><button id="cancel">关闭预览</button></div>
+</section>
+<section id="result" hidden><h2>录制回放</h2><video id="playback" controls playsinline></video>
+<div class="row"><a class="button primary" id="download">保存原片</a><label>起点（秒）<input type="number" id="startTime" min="0" step="0.1" value="0"></label><label>终点（秒）<input type="number" id="endTime" min="0" step="0.1"></label><button id="trim">导出选段</button><a class="button" id="clip" hidden>保存选段</a></div>
+</section>
+<p id="status" role="status">请选择采集来源。</p>
+</main>
+<script type="module" src="app.js"></script>
+</body></html>
