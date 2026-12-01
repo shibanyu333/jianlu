@@ -37,6 +37,9 @@ final class MicrophoneCaptureService: ObservableObject {
     /// Set when the realtime audio writer dropped samples during the take; read by
     /// the recording controller after stop so silent audio loss isn't hidden.
     private(set) var lastWriteFailureMessage: String?
+    /// Host-clock seconds of the first sound the last take wrote, so a camera-only take
+    /// can line this separate voice track up against its first frame precisely.
+    private(set) var lastFirstBufferHostTime: TimeInterval?
 
     /// Rebuilt for every take. The engine's audio unit keeps whatever device it was
     /// last pointed at, so reusing one instance would leave a later "follow the system
@@ -64,6 +67,7 @@ final class MicrophoneCaptureService: ObservableObject {
         let input = engine.inputNode
         startupWarnings = []
         lastWriteFailureMessage = nil
+        lastFirstBufferHostTime = nil
         do {
             if preferences.microphoneNoiseReductionEnabled {
                 do {
@@ -85,8 +89,13 @@ final class MicrophoneCaptureService: ObservableObject {
                 throw MicrophoneCaptureError.cannotCreateAudioFile
             }
 
-            let file = try AVAudioFile(forWriting: outputURL, settings: format.settings)
-            let writer = MicrophoneSampleWriter(file: file)
+            // Voice processing copies its one processed voice into every hardware channel
+            // (7 on a MacBook Air); write it mono, or exports carry a 6.1-channel track.
+            let monoFormat = format.channelCount > 1 && format.commonFormat == .pcmFormatFloat32
+                ? VoiceTrackFormat.monoFormat(for: format)
+                : nil
+            let file = try AVAudioFile(forWriting: outputURL, settings: (monoFormat ?? format).settings)
+            let writer = MicrophoneSampleWriter(file: file, monoFormat: monoFormat)
             outputWriter = writer
             currentOutputURL = outputURL
 
@@ -152,6 +161,7 @@ final class MicrophoneCaptureService: ObservableObject {
         if let writeFailure = outputWriter?.firstWriteFailure {
             lastWriteFailureMessage = "麦克风录音写入失败，部分讲解声音可能缺失：\(writeFailure.localizedDescription)"
         }
+        lastFirstBufferHostTime = outputWriter?.firstBufferHostTime
         outputWriter = nil
         currentOutputURL = nil
         isRecording = false
@@ -171,11 +181,15 @@ final class MicrophoneCaptureService: ObservableObject {
 
 private final class MicrophoneSampleWriter: @unchecked Sendable {
     private let file: AVAudioFile
+    /// Set when the input's channels are folded down to one before writing.
+    private let monoFormat: AVAudioFormat?
     private let failureLock = NSLock()
     private var storedFailure: Error?
+    private var storedFirstBufferHostTime: TimeInterval?
 
-    init(file: AVAudioFile) {
+    init(file: AVAudioFile, monoFormat: AVAudioFormat? = nil) {
         self.file = file
+        self.monoFormat = monoFormat
     }
 
     /// The first write error seen on the realtime audio tap thread, if any.
@@ -185,9 +199,26 @@ private final class MicrophoneSampleWriter: @unchecked Sendable {
         return storedFailure
     }
 
-    func write(_ buffer: AVAudioPCMBuffer) {
+    /// Host-clock seconds of the first buffer written — the file's time zero.
+    var firstBufferHostTime: TimeInterval? {
+        failureLock.lock()
+        defer { failureLock.unlock() }
+        return storedFirstBufferHostTime
+    }
+
+    func write(_ buffer: AVAudioPCMBuffer, at time: AVAudioTime) {
+        failureLock.lock()
+        if storedFirstBufferHostTime == nil, time.isHostTimeValid {
+            storedFirstBufferHostTime = AVAudioTime.seconds(forHostTime: time.hostTime)
+        }
+        failureLock.unlock()
         do {
-            try file.write(from: buffer)
+            if let monoFormat {
+                guard let mono = VoiceTrackFormat.monoBuffer(from: buffer, format: monoFormat) else { return }
+                try file.write(from: mono)
+            } else {
+                try file.write(from: buffer)
+            }
         } catch {
             // Runs on the realtime audio thread: don't touch the main actor here,
             // just remember the first failure so stopRecording can surface it.
@@ -201,7 +232,7 @@ private final class MicrophoneSampleWriter: @unchecked Sendable {
 }
 
 private func makeMicrophoneTapBlock(writer: MicrophoneSampleWriter) -> AVAudioNodeTapBlock {
-    { buffer, _ in
-        writer.write(buffer)
+    { buffer, time in
+        writer.write(buffer, at: time)
     }
 }

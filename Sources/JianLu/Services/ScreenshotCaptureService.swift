@@ -24,7 +24,7 @@ enum ScreenshotCaptureServiceError: LocalizedError {
 final class ScreenshotCaptureService {
     func capture(region: RecordingRegion?, includeAppWindows: Bool) async throws -> CGImage {
         let content = try await SCShareableContent.current
-        guard let display = display(in: content, matching: region) else {
+        guard let display = DisplayGeometry.display(in: content, matching: region) else {
             throw ScreenshotCaptureServiceError.noDisplay
         }
 
@@ -80,13 +80,6 @@ final class ScreenshotCaptureService {
         guard CGImageDestinationFinalize(destination) else {
             throw ScreenshotCaptureServiceError.failedToEncodePNG
         }
-    }
-
-    private func display(in content: SCShareableContent, matching region: RecordingRegion?) -> SCDisplay? {
-        guard let region else {
-            return content.displays.first
-        }
-        return content.displays.first { $0.displayID == region.displayID } ?? content.displays.first
     }
 
     private func sourceRect(for region: RecordingRegion?, display: SCDisplay) -> CGRect {

@@ -29,15 +29,16 @@ JianLu turns *record → annotate → zoom → trim → export* into one flow, b
 | | 中文 | English |
 |---|---|---|
 | 🎥 | 区域/全屏录制，Retina 分辨率 | Region or full-screen capture at native Retina resolution |
+| 🙋 | 摄像头模式：不录屏，只录真人出镜和声音；摄像头、麦克风当场可选，电平实时可见 | Camera mode: no screen, just you and your voice — pick the camera and microphone right there, with a live level meter |
 | 🔍 | 单击鼠标中键放大光标区域，按键可配置 | Middle-click to magnify the cursor area; button is configurable |
-| 🎚️ | 自选摄像头与麦克风：内建、外接 USB、连续互通相机 | Pick the camera and microphone: built-in, external USB, Continuity Camera |
-| 👤 | 摄像头头像框：圆形/椭圆/方形/圆角，可拖动缩放 | Camera bubble: circle, oval, square or rounded — drag and resize |
+| 🎚️ | 自选摄像头与麦克风，选录屏区域时可查看麦克风输入电平 | Choose your camera and microphone and check the input level in the screen area picker |
+| 👤 | 录屏默认关闭人像，可手动开启摄像头头像框：圆形/椭圆/方形/圆角，可拖动缩放 | Screen recording starts with the camera off by default. Optional camera bubble: circle, oval, square or rounded — drag and resize |
 | 🖼️ | 虚拟背景：内置场景 + 自定义图片 | Virtual backgrounds: built-in scenes plus your own image |
 | ✨ | 美颜分三档：磨皮 / 美白 / 瘦脸 | Retouch split into smoothing, whitening and face slimming |
 | ✏️ | 录制中实时标注：画笔、高亮、直线、箭头、方框、圆框 | Live annotation while recording |
 | 📸 | 截图**按下即定格**，在静止画面上从容框选 | Screenshots freeze the screen on keypress, then you select at leisure |
 | 🎨 | 截图编辑器：标注、文字、马赛克 | Screenshot editor with annotation, text and mosaic |
-| ✂️ | 时间线分割/删除片段，导出前预览成片 | Split and delete clips, preview the composited result before exporting |
+| ✂️ | 按播放头分割，点片段跳到起点，⌘Z 撤销、⇧⌘Z 重做，直接预览成片 | Split at the playhead, jump to a clip, undo (⌘Z) or redo (⇧⌘Z), and preview before export |
 | 🌏 | 中英双语，即时切换 | Chinese and English, switchable instantly |
 | 🚀 | 可选开机自启动 | Optional launch at login |
 

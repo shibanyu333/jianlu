@@ -13,16 +13,16 @@ struct PermissionSnapshot {
     var shortcutInputMonitoringGranted: Bool
     var shortcutMonitoringGranted: Bool
 
-    var missingDescriptions: [String] {
+    func missingDescriptions(cameraEnabled: Bool, microphoneEnabled: Bool) -> [String] {
         var missing: [String] = []
         if !screenRecordingGranted { missing.append(tr("屏幕录制", "Screen Recording")) }
-        if !cameraGranted { missing.append(tr("摄像头", "Camera")) }
-        if !microphoneGranted { missing.append(tr("麦克风", "Microphone")) }
+        if cameraEnabled && !cameraGranted { missing.append(tr("摄像头", "Camera")) }
+        if microphoneEnabled && !microphoneGranted { missing.append(tr("麦克风", "Microphone")) }
         if !shortcutMonitoringGranted {
             var shortcutParts: [String] = []
             if !shortcutAccessibilityGranted { shortcutParts.append(tr("辅助功能", "Accessibility")) }
             if !shortcutInputMonitoringGranted { shortcutParts.append(tr("输入监控", "Input Monitoring")) }
-            missing.append("快捷键监听\(shortcutParts.isEmpty ? "" : "（\(shortcutParts.joined(separator: "、"))）")")
+            missing.append(tr("快捷键监听", "Shortcuts") + " (" + shortcutParts.joined(separator: tr("、", ", ")) + ")")
         }
         return missing
     }
@@ -91,6 +91,13 @@ enum PermissionService {
 
     static func openScreenRecordingSettings() {
         let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+        if let url {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    static func openCameraSettings() {
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera")
         if let url {
             NSWorkspace.shared.open(url)
         }

@@ -111,6 +111,33 @@ public enum CameraBackgroundBlur: String, Codable, CaseIterable, Sendable {
     }
 }
 
+/// How the camera's background is treated, the way a presenter thinks about it: left
+/// alone, blurred, or replaced. It is stored through the two existing preferences
+/// (style + blur), so saved preferences and projects need no migration.
+public enum CameraBackgroundMode: String, CaseIterable, Sendable {
+    case off
+    case blur
+    case replace
+
+    public var displayName: String {
+        switch self {
+        case .off:
+            tr("关闭", "Off")
+        case .blur:
+            tr("虚化", "Blur")
+        case .replace:
+            tr("替换", "Replace")
+        }
+    }
+}
+
+public extension CameraBackgroundStyle {
+    /// Every style that swaps the real background for something else.
+    static var replacements: [CameraBackgroundStyle] {
+        allCases.filter { $0 != .original }
+    }
+}
+
 public enum ZoomShortcut: String, Codable, CaseIterable, Sendable {
     case controlOptionCommandZ
     case controlOptionZ
@@ -172,27 +199,31 @@ public enum ZoomMouseButton: String, Codable, CaseIterable, Sendable {
 /// Individually adjustable beauty controls, all 0…1.
 ///
 /// Split out of the old single `cameraBeautyLevel` so each effect can be dialled in on
-/// its own — smoothing evens skin texture, whitening lifts brightness, and slimming
-/// pinches the sides of the detected face inward.
+/// its own — smoothing evens skin texture, whitening lifts skin tone, and slimming
+/// pulls the jaw of the detected face inward. See `CameraRetouch` for how each works.
 public struct CameraBeautySettings: Codable, Equatable, Sendable {
-    /// 磨皮 — surface smoothing that keeps edges.
+    /// 磨皮 — edge-preserving smoothing, on skin only.
     public var smoothing: Double
-    /// 美白 — brightens and lightly warms skin.
+    /// 美白 — brightens skin with a mid-tone lift, plus a little everywhere.
     public var whitening: Double
-    /// 瘦脸 — narrows the face using Vision's detected face box.
+    /// 瘦脸 — narrows the jaw using Vision's detected face box.
     public var faceSlimming: Double
 
     public static let off = CameraBeautySettings(smoothing: 0, whitening: 0, faceSlimming: 0)
-    public static let natural = CameraBeautySettings(smoothing: 0.35, whitening: 0.2, faceSlimming: 0)
+    /// Visible on a close look, invisible as an effect.
+    public static let natural = CameraBeautySettings(smoothing: 0.5, whitening: 0.35, faceSlimming: 0.1)
+    /// 精致 — clearly retouched: smooth skin, bright tone, a slimmer jaw.
+    public static let refined = CameraBeautySettings(smoothing: 0.85, whitening: 0.6, faceSlimming: 0.4)
 
     public var isEnabled: Bool {
         smoothing > 0.001 || whitening > 0.001 || faceSlimming > 0.001
     }
 
-    /// Face slimming is the only control that needs a face detection pass, so the
-    /// processor can skip Vision entirely when it is off.
+    /// Every control uses the face box: slimming warps around it, and smoothing and
+    /// whitening weight the skin mask toward it so skin-coloured walls and wooden
+    /// shelves are left alone. All off is the only case that skips Vision.
     public var needsFaceDetection: Bool {
-        faceSlimming > 0.001
+        isEnabled
     }
 
     public init(smoothing: Double, whitening: Double, faceSlimming: Double) {
@@ -313,7 +344,7 @@ public struct RecordingPreferences: Codable, Equatable, Sendable {
 
     public init(
         includeAppInterface: Bool,
-        cameraEnabled: Bool = true,
+        cameraEnabled: Bool = false,
         microphoneEnabled: Bool = true,
         microphoneNoiseReductionEnabled: Bool = false,
         cameraDeviceID: String? = nil,
@@ -360,7 +391,7 @@ public struct RecordingPreferences: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         includeAppInterface = try container.decodeIfPresent(Bool.self, forKey: .includeAppInterface) ?? false
-        cameraEnabled = try container.decodeIfPresent(Bool.self, forKey: .cameraEnabled) ?? true
+        cameraEnabled = try container.decodeIfPresent(Bool.self, forKey: .cameraEnabled) ?? false
         microphoneEnabled = try container.decodeIfPresent(Bool.self, forKey: .microphoneEnabled) ?? true
         microphoneNoiseReductionEnabled = try container.decodeIfPresent(Bool.self, forKey: .microphoneNoiseReductionEnabled) ?? false
         cameraDeviceID = try container.decodeIfPresent(String.self, forKey: .cameraDeviceID)
@@ -392,7 +423,6 @@ public struct RecordingPreferences: Codable, Equatable, Sendable {
 
     public static let defaults = RecordingPreferences(
         includeAppInterface: false,
-        cameraEnabled: true,
         microphoneEnabled: true,
         microphoneNoiseReductionEnabled: false,
         cameraBackgroundStyle: .original,
@@ -407,6 +437,32 @@ public struct RecordingPreferences: Codable, Equatable, Sendable {
         screenshotFreezesScreen: true,
         openMainWindowAfterRecording: false
     )
+}
+
+public extension RecordingPreferences {
+    var cameraBackgroundMode: CameraBackgroundMode {
+        if cameraBackgroundStyle != .original {
+            return .replace
+        }
+        return cameraBackgroundBlur == .off ? .off : .blur
+    }
+
+    /// Off really is off: the real background, unblurred. Blur keeps the chosen amount
+    /// (or starts at medium), and replace returns to `replacement`.
+    mutating func setCameraBackgroundMode(_ mode: CameraBackgroundMode, replacement: CameraBackgroundStyle = .office) {
+        switch mode {
+        case .off:
+            cameraBackgroundStyle = .original
+            cameraBackgroundBlur = .off
+        case .blur:
+            cameraBackgroundStyle = .original
+            if cameraBackgroundBlur == .off {
+                cameraBackgroundBlur = .medium
+            }
+        case .replace:
+            cameraBackgroundStyle = replacement == .original ? .office : replacement
+        }
+    }
 }
 
 public struct RecordingRegion: Codable, Equatable, Sendable {
@@ -602,18 +658,40 @@ public enum EffectEvent: Codable, Equatable, Sendable {
     }
 }
 
+/// What a take captured. `.camera` takes never record the screen: the camera movie —
+/// background and retouch already baked in — is the picture itself.
+public enum RecordingCaptureMode: String, Codable, CaseIterable, Sendable {
+    case screen
+    case camera
+
+    public var displayName: String {
+        switch self {
+        case .screen:
+            tr("录屏", "Screen")
+        case .camera:
+            tr("摄像头", "Camera")
+        }
+    }
+}
+
 public struct RecordingProject: Codable, Identifiable, Equatable, Sendable {
     public let id: UUID
     public var createdAt: Date
+    /// The movie the edit timeline cuts and the export builds on. For `.camera`
+    /// projects there is no screen, so this is the camera movie itself and
+    /// `cameraRecordingURL` stays nil — the export then treats the talking head as the
+    /// whole picture instead of a bubble on top of something.
     public var screenRecordingURL: URL
     public var cameraRecordingURL: URL?
     public var microphoneRecordingURL: URL?
     public var cameraRecordingOffset: TimeInterval
+    /// Source time at picture time zero. A negative value means the microphone started later.
     public var microphoneRecordingOffset: TimeInterval
     public var sourceDuration: TimeInterval
     public var preferences: RecordingPreferences
     public var events: [EffectEvent]
     public var timeline: EditTimeline
+    public var captureMode: RecordingCaptureMode
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -627,6 +705,7 @@ public struct RecordingProject: Codable, Identifiable, Equatable, Sendable {
         case preferences
         case events
         case timeline
+        case captureMode
     }
 
     public var duration: TimeInterval {
@@ -670,7 +749,8 @@ public struct RecordingProject: Codable, Identifiable, Equatable, Sendable {
         sourceDuration: TimeInterval? = nil,
         preferences: RecordingPreferences = .defaults,
         events: [EffectEvent],
-        timeline: EditTimeline
+        timeline: EditTimeline,
+        captureMode: RecordingCaptureMode = .screen
     ) {
         self.id = id
         self.createdAt = createdAt
@@ -678,11 +758,12 @@ public struct RecordingProject: Codable, Identifiable, Equatable, Sendable {
         self.cameraRecordingURL = cameraRecordingURL
         self.microphoneRecordingURL = microphoneRecordingURL
         self.cameraRecordingOffset = max(0, cameraRecordingOffset)
-        self.microphoneRecordingOffset = max(0, microphoneRecordingOffset)
+        self.microphoneRecordingOffset = microphoneRecordingOffset.isFinite ? microphoneRecordingOffset : 0
         self.sourceDuration = max(0, sourceDuration ?? timeline.sourceDurationEstimate)
         self.preferences = preferences
         self.events = events.sorted { $0.time < $1.time }
         self.timeline = timeline
+        self.captureMode = captureMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -693,11 +774,13 @@ public struct RecordingProject: Codable, Identifiable, Equatable, Sendable {
         cameraRecordingURL = try container.decodeIfPresent(URL.self, forKey: .cameraRecordingURL)
         microphoneRecordingURL = try container.decodeIfPresent(URL.self, forKey: .microphoneRecordingURL)
         cameraRecordingOffset = max(0, try container.decodeIfPresent(TimeInterval.self, forKey: .cameraRecordingOffset) ?? 0)
-        microphoneRecordingOffset = max(0, try container.decodeIfPresent(TimeInterval.self, forKey: .microphoneRecordingOffset) ?? 0)
+        microphoneRecordingOffset = try container.decodeIfPresent(TimeInterval.self, forKey: .microphoneRecordingOffset) ?? 0
         preferences = (try? container.decodeIfPresent(RecordingPreferences.self, forKey: .preferences)) ?? .defaults
         events = (try container.decodeIfPresent([EffectEvent].self, forKey: .events) ?? []).sorted { $0.time < $1.time }
         timeline = try container.decodeIfPresent(EditTimeline.self, forKey: .timeline) ?? .fullLength(duration: 0)
         sourceDuration = max(0, try container.decodeIfPresent(TimeInterval.self, forKey: .sourceDuration) ?? timeline.sourceDurationEstimate)
+        // Every project saved before camera-only takes existed was a screen recording.
+        captureMode = (try? container.decodeIfPresent(RecordingCaptureMode.self, forKey: .captureMode)) ?? .screen
     }
 
     public mutating func appendEvent(_ event: EffectEvent) {

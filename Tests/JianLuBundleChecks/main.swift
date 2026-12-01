@@ -235,6 +235,7 @@ expect(controlBarSource.contains("panel.orderFrontRegardless()"), "recording con
 expect(controlBarSource.contains("controlBarFrame(in:"), "recording control bar uses a reusable bounded layout helper")
 expect(controlBarSource.contains("screenFrame.width - horizontalInset * 2"), "recording control bar width is bounded by the screen")
 expect(!controlBarSource.contains("max(560"), "recording control bar avoids a hard minimum width that can exceed small screens")
+expectOrder("overlay.requestStop()", before: "ScrollView(.horizontal", in: controlBarViewSource, "stop stays reachable outside the scrolling tool list")
 expect(controlBarViewSource.contains("overlay.isFinishing"), "the control bar shows that a stop is in progress instead of looking frozen")
 expect(controlBarViewSource.contains("正在结束录制，请稍候…"), "the control bar names what it is waiting on while the movie is finalized")
 expect(controlBarViewSource.contains("ScrollView(.horizontal, showsIndicators: false)"), "recording control bar keeps all named controls reachable on narrow screens")
@@ -268,8 +269,15 @@ expect(settingsViewSource.contains("TabView"), "settings are grouped into tabs i
 expect(settingsViewSource.contains("$appState.preferences.cameraBeauty.smoothing"), "settings expose 磨皮 / smoothing on its own")
 expect(settingsViewSource.contains("$appState.preferences.cameraBeauty.whitening"), "settings expose 美白 / whitening on its own")
 expect(settingsViewSource.contains("$appState.preferences.cameraBeauty.faceSlimming"), "settings expose 瘦脸 / face slimming on its own")
-expect(settingsViewSource.contains("appState.chooseCameraBackgroundImage()"), "settings can pick a custom camera background image")
-expect(settingsViewSource.contains("appState.clearCameraBackgroundImage()"), "a chosen background image can be removed again")
+// The background is one 关闭 / 虚化 / 替换 control shared by settings and the camera
+// studio. As a style menu plus a blur row, the blur row's 「关闭」 was the only "off"
+// on screen and it never switched a replaced background off.
+let cameraBackgroundControlsURL = projectRoot.appendingPathComponent("Sources/JianLu/Views/CameraBackgroundControls.swift")
+let cameraBackgroundControlsSource = (try? String(contentsOf: cameraBackgroundControlsURL, encoding: .utf8)) ?? ""
+expect(settingsViewSource.contains("CameraBackgroundControls()"), "the Camera settings tab uses the shared background control")
+expect(cameraBackgroundControlsSource.contains("ForEach(CameraBackgroundMode.allCases"), "background off / blur / replace is one choice, so off is a single click")
+expect(cameraBackgroundControlsSource.contains("appState.chooseCameraBackgroundImage()"), "a custom camera background image can be picked")
+expect(cameraBackgroundControlsSource.contains("appState.clearCameraBackgroundImage()"), "a chosen background image can be removed again")
 expect(settingsViewSource.contains("selection: $appState.preferences.language"), "settings expose the UI language")
 expect(settingsViewSource.contains("isOn: launchAtLoginBinding"), "settings expose launch at login")
 expect(settingsViewSource.contains("appState.openLoginItemsSettings()"), "settings can jump to the Login Items pane when macOS wants approval")
@@ -673,6 +681,8 @@ for (name, source) in [
 }
 
 expect(captureServiceSource.contains("defer {\n            cleanupAfterStop()"), "screen stop cleanup runs even when stop capture reports an error")
+expectOrder("recordingOutput.recordedDuration.seconds > 0", before: "try await stream.stopCapture()", in: captureServiceSource, "an immediate stop gives the writer a chance to receive its first sample")
+expect(captureServiceSource.contains("owner.delegateProxy === self"), "late callbacks cannot finish a later recording")
 expect(captureServiceSource.contains("private func cleanupAfterStop()"), "screen stop cleanup is centralized")
 expect(captureServiceSource.contains("stream = nil\n        recordingOutput = nil"), "screen stop cleanup clears stale stream and output references")
 
@@ -686,14 +696,14 @@ expect(appStateSource.contains("private let screenshotCaptureService = Screensho
 // Screenshots freeze the screen at the shortcut: the still must be grabbed BEFORE any
 // 简录 UI shows, the selection is made on it, and the final image is cropped out of it
 // instead of re-capturing a screen that kept moving while the user dragged.
-expect(appStateSource.contains("func captureFrozenScreenIfNeeded()"), "screenshots can freeze the screen before the selection UI appears")
+expect(appStateSource.contains("screenshotCaptureService.captureFrozenScreen("), "screenshots can freeze the screen before the selection UI appears")
 expectOrder(
-    "await captureFrozenScreenIfNeeded()",
-    before: "showScreenshotSelectionPanel(initialRegion: nil)",
+    "await screenshotCaptureService.captureFrozenScreen(",
+    before: "showScreenshotSelectionPanel(initialRegion: fullScreen ? fullScreenRegion : nil, on: screen)",
     in: appStateSource,
     "the screen is frozen before the selection panel is shown, so the still is the moment the shortcut fired"
 )
-expect(appStateSource.contains("frozenScreen: frozenScreenshotImage"), "the selection panel selects on top of the frozen still")
+expect(appStateSource.contains("frozenScreen: frozenScreenshot?.image"), "the selection panel selects on top of the frozen still")
 expect(
     appStateSource.contains("screenshotCaptureService.crop("),
     "the confirmed screenshot is cropped out of the frozen still instead of re-capturing the live screen"
@@ -718,13 +728,13 @@ expect(
 expect(appStateSource.contains("private let regionSelectionController = CaptureRegionSelectionWindowController()"), "app state owns the inline screenshot selection/editor window")
 expect(appStateSource.contains("func takeScreenshotIntent()"), "app state exposes a screenshot intent")
 expect(appStateSource.contains("func takeFullScreenshotIntent()"), "app state exposes full-screen screenshot intent")
-expect(appStateSource.contains("private func beginScreenshotSelection() async"), "app state can open screenshot region selection")
+expect(appStateSource.contains("private func beginScreenshotSelection(fullScreen: Bool = false) async"), "app state can open screenshot region selection")
 expect(appStateSource.contains("private func captureScreenshot(region: RecordingRegion?, rememberRegion: Bool) async"), "app state can capture selected or full screenshots")
 expect(appStateSource.contains("private func finishScreenshotEditing"), "app state completes inline screenshot editing")
 expect(appStateSource.contains("preferences.screenshotAutoCopyOnFinish"), "app state respects the screenshot auto-copy preference")
 let screenshotSelectionAppStateSource = sourceSlice(
     in: appStateSource,
-    from: "private func beginScreenshotSelection() async",
+    from: "private func beginScreenshotSelection(fullScreen: Bool = false) async",
     to: "private func cancelScreenshotSelection()"
 )
 expect(
@@ -745,7 +755,7 @@ expect(
 )
 expectOrder(
     "AppWindowUtility.beginCaptureSession()",
-    before: "showScreenshotSelectionPanel(initialRegion: nil)",
+    before: "showScreenshotSelectionPanel(initialRegion: fullScreen ? fullScreenRegion : nil, on: screen)",
     in: appStateSource,
     "the screenshot session remembers the frontmost app before its panel activates JianLu"
 )
@@ -989,19 +999,7 @@ expect(deleteProjectSource.contains("cancelRenderedPreview(for: id)"), "deleting
 expect(deleteProjectSource.contains("recentProjects.remove(at: index)"), "deleting a recording drops it from the saved library")
 expect(appStateSource.contains("return recentProjects.first { $0.id == selectedProjectID } ?? recentProjects.first"), "stale selected project IDs fall back to the first available project")
 expect(appStateSource.contains("deleteUnusedSidecarRecordings()"), "recordings with no exportable segments clean unreferenced sidecar files")
-expect(
-    appStateSource.contains("""
-        } catch {
-            if cameraCaptureService.hasActiveRecording {
-                try? await cameraCaptureService.stopRecording()
-            }
-            if microphoneCaptureService.hasActiveRecording {
-                try? microphoneCaptureService.stopRecording()
-            }
-            deleteUnusedSidecarRecordings()
-"""),
-    "stop recording failures also clean unreferenced sidecar files"
-)
+expect(stopRecordingAppStateSource.contains("let recoveryURLs = [activeScreenRecordingURL, activeCameraRecordingURL, activeMicrophoneRecordingURL]"), "stop failures keep available tracks for recovery")
 expect(appStateSource.contains("try? FileManager.default.removeItem(at: activeCameraRecordingURL)"), "no-export cleanup removes unused camera sidecars")
 expect(appStateSource.contains("try? FileManager.default.removeItem(at: activeMicrophoneRecordingURL)"), "no-export cleanup removes unused microphone sidecars")
 expectOrder(
@@ -1012,18 +1010,16 @@ expectOrder(
 )
 expect(appStateSource.contains("renderedPreviewURLs[id] = outputURL"), "successful exports become the current editor preview")
 expect(appStateSource.contains("func openCurrentVideo(for project: RecordingProject)"), "app state can open the current editor video")
-expect(appStateSource.contains("NSWorkspace.shared.open(previewURL(for: project))"), "current editor video opens through the workspace")
+expect(appStateSource.contains("NSWorkspace.shared.open(url)"), "current editor video opens through the workspace")
 expect(appStateSource.contains("@Published var activeExportProjectID"), "app state tracks which project owns the active export")
 expect(appStateSource.contains("@Published var exportProgress"), "app state exposes export progress for the editor")
 expect(appStateSource.contains("@Published var isCancellingExport"), "app state exposes export cancellation state")
 expect(appStateSource.contains("activeExportProjectID = id"), "formal export records the active project id")
 expect(appStateSource.contains("activeExportProjectID = nil"), "formal export clears the active project id after finishing")
-expect(appStateSource.contains("startExportProgressPolling(for: id)"), "formal exports poll progress while running")
-expect(appStateSource.contains("exportProgress = exportService.progress"), "formal export progress mirrors the export service")
-expect(appStateSource.contains("\\(Int(exportProgress * 100))%"), "formal export message includes a percent")
+expect(appStateSource.contains("self.exportProgress = progress"), "formal exports publish progress from their own session")
 expect(appStateSource.contains("func cancelExportIntent(for id: UUID)"), "formal export can be cancelled from the editor")
 expect(appStateSource.contains("activeExportProjectID == id"), "formal export cancellation only applies to the active export project")
-expect(appStateSource.contains("exportService.cancelCurrentExport()"), "formal export cancellation stops the underlying export session")
+expect(appStateSource.contains("exportTask?.cancel()"), "formal export cancellation stops the underlying export session")
 expect(appStateSource.contains("已取消导出"), "formal export cancellation has Chinese feedback")
 expect(appStateSource.contains("导出完成，下面播放的是最新成片"), "successful exports explain that the preview is the final movie")
 expectOrder(
@@ -1032,14 +1028,15 @@ expectOrder(
     in: appStateSource,
     "successful exports delete the stale generated preview before replacing it with the final movie"
 )
-expect(appStateSource.contains("if let currentProject = recentProjects.first(where: { $0.id == id }) {\n                    ensureRenderedPreview(for: currentProject)\n                }"), "failed exports restart the rendered preview that export cancelled")
-expect(appStateSource.contains("previewExportService.cancelCurrentExport()"), "cancelling rendered previews also cancels the export session")
+expect(occurrenceCount(of: "renderForExternalPlayer(project)", in: appStateSource) == 1, "only opening an edit externally requests a rendered preview file")
+
+expect(appStateSource.contains("renderedPreviewTasks[projectID]?.cancel()"), "cancelling rendered previews also cancels the export session")
 expect(appStateSource.contains("deleteGeneratedPreviewIfNeeded"), "stale rendered previews are cleaned from disk")
 expect(appStateSource.contains("url.lastPathComponent.hasPrefix(\"preview-\")"), "preview cleanup only removes generated preview files")
 expectOrder(
-    "deleteGeneratedPreviewIfNeeded(renderedPreviewURLs[project.id])",
-    before: "renderedPreviewURLs[project.id] = nil",
-    in: appStateSource,
+    "deleteGeneratedPreviewIfNeeded(renderedPreviewURLs[id])",
+    before: "renderedPreviewURLs[id] = nil",
+    in: sourceSlice(in: appStateSource, from: "private func invalidatePreview", to: "private func renderForExternalPlayer"),
     "stale preview files are deleted before dropping their URL"
 )
 expect(appStateSource.contains("if Task.isCancelled {\n                    deleteGeneratedPreviewIfNeeded(outputURL)\n                    return\n                }"), "cancelled preview tasks delete a completed but unused preview file")
@@ -1053,11 +1050,13 @@ expectOrder(
 let exportServiceURL = projectRoot.appendingPathComponent("Sources/JianLu/Services/ExportService.swift")
 let exportServiceSource = (try? String(contentsOf: exportServiceURL, encoding: .utf8)) ?? ""
 expect(exportServiceSource.contains("ProjectVideoCompositionBuilder.build(project: project)"), "export service uses the shared project video composition builder")
-expect(exportServiceSource.contains("func cancelCurrentExport()"), "export service exposes cancellation for stale previews")
-expect(exportServiceSource.contains("activeExportSession?.cancelExport()"), "export service cancels the underlying AVAssetExportSession")
-expect(exportServiceSource.contains("startProgressPolling(for: exportSession)"), "export service polls AVAssetExportSession progress")
-expect(exportServiceSource.contains("progress = Double(exportSession.progress)"), "export service publishes session progress")
-expect(exportServiceSource.contains("stopProgressPolling()"), "export service stops progress polling after export")
+expectOrder(
+    ["try Task.checkCancellation()", "ProjectVideoCompositionBuilder.build(project: project)", "try Task.checkCancellation()", "try await exportSession.export", "try Task.checkCancellation()"],
+    in: exportServiceSource,
+    "cancellation is honored before preparation, before encoding and before returning the file"
+)
+expect(exportServiceSource.contains("exportSession.states(updateInterval:"), "progress belongs to the current export session")
+expect(exportServiceSource.contains("defer { progressTask?.cancel() }"), "the progress observer stops when its export ends")
 expect(exportServiceSource.contains("try? FileManager.default.removeItem(at: outputURL)"), "failed exports remove incomplete output files")
 expectOrder(
     "try? FileManager.default.removeItem(at: outputURL)",
@@ -1092,7 +1091,7 @@ expect(contentViewSource.contains("StatusChipRow"), "camera, microphone, zoom, s
 expect(contentViewSource.contains("AlertStack"), "permission and error banners are collected in one place")
 expect(contentViewSource.contains("SettingsLink"), "settings are reachable from the main window")
 expect(contentViewSource.contains("appState.toggleCameraIntent()"), "the camera chip toggles the camera")
-expect(contentViewSource.contains("正在启动"), "the record button labels its startup state")
+expect(contentViewSource.contains("appState.stopRequestedDuringStartup"), "the screen button accepts a stop during startup and reflects the queued stop")
 expect(contentViewSource.contains("输入监控"), "permission UI names Input Monitoring for zoom hotkeys")
 expect(contentViewSource.contains("appState.permissionSnapshot.shortcutRecoveryMessage"), "permission warning shows the precise missing shortcut permission")
 expect(contentViewSource.contains("打开辅助功能"), "permission warning has a direct Accessibility settings action")
@@ -1146,7 +1145,11 @@ expect(microphoneCaptureServiceSource.contains("MicrophoneSampleWriter: @uncheck
 expect(microphoneCaptureServiceSource.contains("makeMicrophoneTapBlock"), "microphone audio tap block is created outside MainActor service isolation")
 
 let cameraCaptureServiceURL = projectRoot.appendingPathComponent("Sources/JianLu/Services/CameraCaptureService.swift")
-let cameraCaptureServiceSource = (try? String(contentsOf: cameraCaptureServiceURL, encoding: .utf8)) ?? ""
+// The take writer lives in JianLuCore (so the core checks can drive it with synthetic
+// frames and sound); the capture service and its writer are checked as one unit.
+let cameraMovieWriterURL = projectRoot.appendingPathComponent("Sources/JianLuCore/Capture/CameraMovieWriter.swift")
+let cameraMovieWriterSource = (try? String(contentsOf: cameraMovieWriterURL, encoding: .utf8)) ?? ""
+let cameraCaptureServiceSource = ((try? String(contentsOf: cameraCaptureServiceURL, encoding: .utf8)) ?? "") + cameraMovieWriterSource
 let cameraFrameProcessorURL = projectRoot.appendingPathComponent("Sources/JianLuCore/Export/CameraFrameProcessor.swift")
 let cameraFrameProcessorSource = (try? String(contentsOf: cameraFrameProcessorURL, encoding: .utf8)) ?? ""
 expect(cameraCaptureServiceSource.contains("cleanupAfterFailedStart"), "camera startup failures clean partial recorder state")
@@ -1178,10 +1181,37 @@ expect(cameraCaptureServiceSource.contains("try? FileManager.default.removeItem(
 
 let cameraProcessorURL = projectRoot.appendingPathComponent("Sources/JianLuCore/Export/CameraFrameProcessor.swift")
 let cameraProcessorSource = (try? String(contentsOf: cameraProcessorURL, encoding: .utf8)) ?? ""
-expect(cameraProcessorSource.contains("func smoothedSkin("), "the processor implements 磨皮 / smoothing")
-expect(cameraProcessorSource.contains("func whitened("), "the processor implements 美白 / whitening")
-expect(cameraProcessorSource.contains("func slimmedFace("), "the processor implements 瘦脸 / face slimming")
-expect(cameraProcessorSource.contains("CIBumpDistortion"), "face slimming warps the frame instead of only recolouring it")
+// The retouch and matte maths are stateless files of their own (so the core checks can
+// measure them on synthetic frames); the processor keeps Vision, face tracking and the
+// background caches.
+let cameraRetouchSource = (try? String(
+    contentsOf: projectRoot.appendingPathComponent("Sources/JianLuCore/Export/CameraRetouch.swift"),
+    encoding: .utf8
+)) ?? ""
+let cameraMatteSource = (try? String(
+    contentsOf: projectRoot.appendingPathComponent("Sources/JianLuCore/Export/CameraMatte.swift"),
+    encoding: .utf8
+)) ?? ""
+expect(cameraRetouchSource.contains("func smoothedSkin("), "the retouch pipeline implements 磨皮 / smoothing")
+expect(cameraRetouchSource.contains("func whitened("), "the retouch pipeline implements 美白 / whitening")
+expect(cameraRetouchSource.contains("func slimmedFace("), "the retouch pipeline implements 瘦脸 / face slimming")
+expect(cameraRetouchSource.contains("CIBumpDistortion"), "face slimming warps the frame instead of only recolouring it")
+expect(cameraRetouchSource.contains("CIEdgePreserveUpsampleFilter"), "skin smoothing preserves edges instead of blurring the whole frame")
+expect(cameraRetouchSource.contains("func skinMask("), "smoothing and whitening are limited to skin")
+expect(cameraMatteSource.contains("CIEdgePreserveUpsampleFilter"), "the person matte is upsampled along the frame's real edges, not stretched")
+expect(cameraMatteSource.contains("func haloFreeBlur("), "background blur does not smear the presenter into the room")
+expect(cameraMatteSource.contains(".clampedToExtent()"), "blurs clamp first, so the frame border does not darken")
+expect(cameraProcessorSource.contains("VNSequenceRequestHandler"), "person segmentation treats the camera feed as one sequence")
+expect(
+    cameraProcessorSource.contains("CameraRetouch.slimmedFace(mask"),
+    "the matte follows the slimming warp, so the background behind a slimmed face stays straight"
+)
+expectOrder(
+    "CameraRetouch.retouched(",
+    before: "CameraMatte.composite(",
+    in: cameraProcessorSource,
+    "the presenter is retouched before the new background goes behind them"
+)
 expect(cameraProcessorSource.contains("VNDetectFaceRectanglesRequest"), "face slimming uses a detected face box")
 expect(
     cameraProcessorSource.contains("faceDetectionCountdown") && cameraProcessorSource.contains("faceDetectionFrameInterval"),
@@ -1237,10 +1267,21 @@ expect(
 expect(cameraCaptureServiceSource.contains("func selectDevice(_ deviceID: String?)"), "the camera can be switched without restarting the app")
 expect(cameraCaptureServiceSource.contains("MediaDeviceCatalog.camera(preferredID: preferredDeviceID)"), "the camera session opens the selected device rather than always the system default")
 expect(cameraCaptureServiceSource.contains("guard configured, !hasActiveRecording else { return }"), "a camera swap is refused mid-take, where the writer's frame size is already fixed")
-expect(cameraCaptureServiceSource.contains("private func applyMirroring()"), "mirroring is reapplied after an input swap rebuilds the connection")
+expect(cameraCaptureServiceSource.contains("private static func applyMirroring(to videoOutput:"), "mirroring is reapplied after an input swap rebuilds the connection")
 expect(
-    occurrenceCount(of: "applyMirroring()", in: cameraCaptureServiceSource) >= 3,
+    occurrenceCount(of: "Self.applyMirroring(to: videoOutput)", in: cameraCaptureServiceSource) >= 2,
     "mirroring is applied on first configuration and on every device swap"
+)
+// AVCaptureSession enumerates its inputs while starting, so configuring it from another
+// thread at that moment aborts the process (measured: the studio's monitoring microphone
+// attaching during startRunning). Every change to the session goes through one queue.
+expect(
+    occurrenceCount(of: "sessionQueue.sync", in: cameraCaptureServiceSource) >= 4,
+    "session inputs and outputs are only changed on the session queue"
+)
+expect(
+    !cameraCaptureServiceSource.contains("\n        session.beginConfiguration()"),
+    "no session configuration happens straight from the main actor"
 )
 expect(cameraCaptureServiceSource.contains("selectDevice(preferences.cameraDeviceID)"), "starting a recording honours the camera stored in the frozen preferences")
 
@@ -1290,5 +1331,107 @@ expect(
 expect(settingsViewSource.contains("MediaDevicePicker"), "camera and microphone can be chosen from settings")
 expect(settingsViewSource.contains("isLocked: appState.isDeviceSelectionLocked"), "the device pickers are locked while a recording is running")
 expect(settingsViewSource.contains("deviceCatalog.refresh()"), "the settings panes rescan devices instead of trusting a stale list")
+
+// Camera-only takes: no screen, the processed camera movie is the picture. Camera and
+// microphone are picked right in the studio, and the take's sound is either written
+// into the camera movie on the session clock or, with noise reduction, lined up on
+// capture host time.
+let cameraStudioViewURL = projectRoot.appendingPathComponent("Sources/JianLu/Views/CameraStudioView.swift")
+let cameraStudioViewSource = (try? String(contentsOf: cameraStudioViewURL, encoding: .utf8)) ?? ""
+let cameraStudioControllerURL = projectRoot.appendingPathComponent("Sources/JianLu/Services/CameraStudioWindowController.swift")
+let cameraStudioControllerSource = (try? String(contentsOf: cameraStudioControllerURL, encoding: .utf8)) ?? ""
+expect(appStateSource.contains("func openCameraStudioIntent()"), "camera mode has its own studio window")
+expect(appStateSource.contains("RecordingPermissionGate.cameraRecordingDecision("), "camera mode asks for the camera, not Screen Recording")
+let startCameraTakeSource = sourceSlice(
+    in: appStateSource,
+    from: "private func startCameraRecording() async",
+    to: "private func stopCameraRecording() async"
+)
+expect(
+    !startCameraTakeSource.contains("ensureRecordingPermissions()")
+        && !startCameraTakeSource.contains("captureService.startDisplayRecording"),
+    "a camera take never starts a screen capture or waits on Screen Recording permission"
+)
+expect(
+    startCameraTakeSource.contains("recordsMicrophone: recordsMicrophoneInCameraMovie"),
+    "a camera take records its sound into the camera movie unless noise reduction owns the microphone"
+)
+expectOrder(
+    "microphoneCaptureService.startRecording(preferences: recordingPreferences)",
+    before: "cameraCaptureService.startRecording(",
+    in: startCameraTakeSource,
+    "a noise-reduced voice track starts before the picture, so its offset into the take is never negative"
+)
+expect(
+    appStateSource.contains("if activeCaptureMode == .camera {\n            await stopCameraRecording()"),
+    "stopping routes a camera take to its own finish"
+)
+let stopCameraTakeSource = sourceSlice(
+    in: appStateSource,
+    from: "private func stopCameraRecording() async",
+    to: "private func finishCameraTake()"
+)
+expect(stopCameraTakeSource.contains("captureMode: .camera"), "camera takes are saved as camera projects")
+expect(
+    stopCameraTakeSource.contains("cameraCaptureService.lastFirstFrameHostTime")
+        && stopCameraTakeSource.contains("microphoneCaptureService.lastFirstBufferHostTime"),
+    "a separate voice track is lined up on capture host time, not on when two start calls returned"
+)
+expect(
+    !stopCameraTakeSource.contains("AppWindowUtility.restoreMainWindows()"),
+    "a finished camera take does not pull the main window forward"
+)
+expect(
+    appStateSource.contains("if activeCaptureMode == .camera, action.drivesScreenOverlay"),
+    "zoom and markup keys stay quiet during a camera take, which has no overlay"
+)
+expect(cameraStudioViewSource.contains("CameraPreviewView("), "the studio shows the same processed preview the take writes")
+expect(
+    cameraStudioViewSource.contains("selection: $appState.preferences.cameraDeviceID")
+        && cameraStudioViewSource.contains("selection: $appState.preferences.microphoneDeviceID"),
+    "camera and microphone are picked right in the studio"
+)
+expect(
+    occurrenceCount(of: "isLocked: appState.isDeviceSelectionLocked", in: cameraStudioViewSource) >= 2,
+    "the studio's device pickers lock for the length of a take"
+)
+expect(cameraStudioViewSource.contains("cameraService.microphoneLevel"), "the studio shows a live level for the chosen microphone")
+expect(
+    cameraStudioViewSource.contains("$appState.preferences.cameraBeauty.smoothing")
+        && cameraStudioViewSource.contains("CameraBackgroundControls()"),
+    "background and retouch are adjusted while looking at the result"
+)
+expect(
+    cameraStudioViewSource.contains(".aspectRatio(frameAspectRatio, contentMode: .fit)"),
+    "the stage frames the camera at its own aspect ratio, so nothing the take records is cropped away"
+)
+expect(cameraStudioControllerSource.contains("appState.cameraStudioDidClose()"), "closing the studio ends a running take instead of orphaning it")
+// macOS Video Effects replace the background before 简录 sees a frame; with it on,
+// 「背景 › 关闭」 showed a gradient and looked broken. The studio names the real culprit.
+expect(cameraCaptureServiceSource.contains("device.isBackgroundReplacementActive"), "the studio notices macOS's own background replacement, which 简录's switches cannot undo")
+expect(cameraCaptureServiceSource.contains("AVCaptureDevice.showSystemUserInterface(.videoEffects)"), "the system Video Effects panel can be opened from 简录")
+expect(cameraStudioViewSource.contains("cameraService.openSystemVideoEffects()"), "the studio links straight to macOS Video Effects so a system background can be switched off")
+expect(cameraCaptureServiceSource.contains("AVCaptureAudioDataOutput"), "a camera take's microphone runs on the camera session's own clock")
+expect(
+    cameraCaptureServiceSource.contains("audioOutput.audioSettings = CameraMovieWriter.microphoneSampleSettings"),
+    "the session delivers sound in the one format the writer's sound input is set up for"
+)
+expect(cameraMovieWriterSource.contains("audioInput?.markAsFinished()"), "the camera movie's sound track is finished together with its picture")
+expect(cameraCaptureServiceSource.contains("func setPreviewPinned(_ pinned: Bool)"), "the studio keeps the camera live between takes")
+expect(microphoneCaptureServiceSource.contains("lastFirstBufferHostTime"), "the voice-processing path reports when its first sound was captured")
+expect(
+    microphoneCaptureServiceSource.contains("VoiceTrackFormat.monoBuffer(from: buffer, format: monoFormat)"),
+    "the noise-reduced voice is written mono — voice processing copies it into every hardware channel, which exported as a 6.1-channel track"
+)
+expect(contentViewSource.contains("appState.cameraModeButtonIntent()"), "the main window offers camera mode next to screen recording")
+expect(statusBarControllerSource.contains("openCameraStudioIntent()"), "the menu bar opens camera mode too")
+expect(appSource.contains("appState.openCameraStudioIntent()"), "the Capture menu opens camera mode")
+
+expect(appSource.contains("@FocusedValue(\\.editingProjectID)"), "undo commands follow the active editor window")
+let selectionMonitorURL = projectRoot.appendingPathComponent("Sources/JianLu/Services/SelectionMicrophoneMonitor.swift")
+let selectionMonitorSource = (try? String(contentsOf: selectionMonitorURL, encoding: .utf8)) ?? ""
+expectOrder(["guard enabled else", "authorizationStatus(for: .audio)", "MediaDeviceCatalog.microphone(preferredID: preferredID)", "session.startRunning()"], in: selectionMonitorSource, "the area picker only opens the chosen microphone when enabled and authorized")
+expect(appStateSource.contains("await regionSelectionController.microphoneMonitor.waitForRelease()"), "the recording waits for the picker to give back the microphone")
+expect(regionSelectionController.contains("microphoneMonitor.stop()"), "closing the picker stops microphone monitoring")
 
 print("JianLuBundleChecks passed")

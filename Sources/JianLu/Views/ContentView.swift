@@ -102,14 +102,38 @@ private struct HeroPanel: View {
             HStack(spacing: 12) {
                 PrimaryActionButton(
                     title: recordingButtonTitle,
-                    subtitle: tr("选区域后开始录屏", "Pick an area, then record"),
+                    subtitle: appState.activeCaptureMode == .screen
+                        ? tr("结束并保存本次录屏", "Finish and save this recording")
+                        : tr("选区域后开始录屏", "Pick an area, then record"),
                     systemImage: recordingButtonSymbol,
-                    tint: appState.isRecording ? .red : .accentColor,
-                    isBusy: appState.isStartingRecording || appState.isStoppingRecording || appState.isPreparingRegionSelection
+                    tint: isScreenTakeRunning ? .red : .accentColor,
+                    isBusy: isScreenTakeBusy || appState.isPreparingRegionSelection
                 ) {
                     appState.toggleRecordingIntent()
                 }
-                .disabled(appState.isStoppingRecording || appState.isStartingRecording || appState.isPreparingRegionSelection)
+                .disabled(
+                    appState.activeCaptureMode == .camera
+                        || appState.isStoppingRecording
+                        || appState.stopRequestedDuringStartup
+                        || appState.isPreparingRegionSelection
+                )
+
+                PrimaryActionButton(
+                    title: cameraButtonTitle,
+                    subtitle: tr("只录真人出镜和声音，不录屏幕", "Just you and your voice, no screen"),
+                    systemImage: isCameraTakeRunning ? "stop.circle.fill" : "person.crop.square",
+                    tint: isCameraTakeRunning ? .red : .indigo,
+                    isBusy: appState.activeCaptureMode == .camera && (appState.isStartingRecording || appState.isStoppingRecording)
+                ) {
+                    appState.cameraModeButtonIntent()
+                }
+                .disabled(
+                    appState.activeCaptureMode == .screen
+                        || appState.isPreparingRegionSelection
+                        || appState.isSelectingRegion
+                        || appState.stopRequestedDuringStartup
+                        || (appState.activeCaptureMode == .camera && appState.isStoppingRecording)
+                )
 
                 PrimaryActionButton(
                     title: screenshotButtonTitle,
@@ -133,9 +157,32 @@ private struct HeroPanel: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
+    private var isScreenTakeRunning: Bool {
+        appState.activeCaptureMode == .screen
+    }
+
+    private var isCameraTakeRunning: Bool {
+        appState.isRecording && appState.activeCaptureMode == .camera
+    }
+
+    /// A camera take starting or stopping must not spin the screen button too.
+    private var isScreenTakeBusy: Bool {
+        appState.activeCaptureMode != .camera && (appState.isStartingRecording || appState.isStoppingRecording)
+    }
+
+    private var cameraButtonTitle: String {
+        guard appState.activeCaptureMode == .camera else { return tr("摄像头录制", "Camera recording") }
+        if appState.isStoppingRecording { return tr("正在保存", "Saving…") }
+        if appState.stopRequestedDuringStartup { return tr("正在停止", "Stopping…") }
+        return tr("结束摄像头录制", "Stop camera take")
+    }
+
     private var recordingButtonTitle: String {
+        // The screen button sits idle, and disabled, while a camera take runs.
+        if appState.activeCaptureMode == .camera { return tr("开始录屏", "Record screen") }
         if appState.isStoppingRecording { return tr("正在停止", "Stopping…") }
-        if appState.isStartingRecording { return tr("正在启动", "Starting…") }
+        if appState.stopRequestedDuringStartup { return tr("正在停止", "Stopping…") }
+        if appState.isStartingRecording { return tr("停止录制", "Stop recording") }
         if appState.isPreparingRegionSelection { return tr("准备中", "Preparing…") }
         if appState.isRecording { return tr("停止录制", "Stop recording") }
         if appState.isSelectingRegion { return tr("确认区域", "Confirm area") }
@@ -149,7 +196,9 @@ private struct HeroPanel: View {
     }
 
     private var recordingButtonSymbol: String {
-        if appState.isStartingRecording || appState.isPreparingRegionSelection { return "hourglass" }
+        if appState.activeCaptureMode == .camera { return "record.circle" }
+        if appState.activeCaptureMode == .screen { return "stop.circle.fill" }
+        if appState.isPreparingRegionSelection { return "hourglass" }
         if appState.isRecording { return "stop.circle.fill" }
         if appState.isSelectingRegion { return "record.circle" }
         return "record.circle"
@@ -203,10 +252,16 @@ private struct StatusChipRow: View {
     @EnvironmentObject private var appState: AppState
     private let columns = [GridItem(.adaptive(minimum: 190), spacing: 10)]
 
+    private var microphoneDetail: String {
+        guard appState.microphoneEnabledForCurrentTake else { return tr("已关闭", "Off") }
+        guard appState.permissionSnapshot.microphoneGranted else { return tr("需要麦克风权限", "Microphone access needed") }
+        return appState.noiseReductionForCurrentTake ? tr("已开启 · 降噪", "On · noise reduction") : tr("已开启", "On")
+    }
+
     var body: some View {
         LazyVGrid(columns: columns, alignment: .leading, spacing: 10) {
             StatusChip(
-                title: tr("摄像头", "Camera"),
+                title: tr("录屏人像", "Screen recording camera"),
                 detail: appState.cameraEnabled
                     ? appState.preferences.cameraShape.displayName + " · \(Int(appState.preferences.cameraFrame.width * 100))%"
                     : tr("已关闭", "Off"),
@@ -218,14 +273,14 @@ private struct StatusChipRow: View {
 
             StatusChip(
                 title: tr("麦克风", "Microphone"),
-                detail: appState.preferences.microphoneEnabled
-                    ? (appState.preferences.microphoneNoiseReductionEnabled ? tr("已开启 · 降噪", "On · noise reduction") : tr("已开启", "On"))
-                    : tr("已关闭", "Off"),
-                systemImage: appState.preferences.microphoneEnabled ? "mic.fill" : "mic.slash",
-                isOn: appState.preferences.microphoneEnabled
+                detail: microphoneDetail,
+                systemImage: appState.microphoneEnabledForCurrentTake ? "mic.fill" : "mic.slash",
+                isOn: appState.microphoneEnabledForCurrentTake && appState.permissionSnapshot.microphoneGranted
             ) {
                 appState.preferences.microphoneEnabled.toggle()
             }
+            .disabled(appState.isDeviceSelectionLocked)
+            .help(tr("在开始录制前选择是否录入麦克风。", "Choose whether to record the microphone before starting a take."))
 
             StatusChip(
                 title: tr("鼠标放大", "Mouse zoom"),
@@ -251,11 +306,11 @@ private struct StatusChipRow: View {
 
             StatusChip(
                 title: tr("权限", "Permissions"),
-                detail: appState.permissionSnapshot.missingDescriptions.isEmpty
+                detail: appState.missingRecordingPermissions.isEmpty
                     ? tr("已就绪", "All granted")
-                    : tr("缺少 ", "Missing ") + "\(appState.permissionSnapshot.missingDescriptions.count)",
-                systemImage: appState.permissionSnapshot.missingDescriptions.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
-                isOn: appState.permissionSnapshot.missingDescriptions.isEmpty
+                    : tr("缺少 ", "Missing ") + "\(appState.missingRecordingPermissions.count)",
+                systemImage: appState.missingRecordingPermissions.isEmpty ? "checkmark.shield.fill" : "exclamationmark.shield.fill",
+                isOn: appState.missingRecordingPermissions.isEmpty
             ) {
                 appState.requestPermissions()
             }
@@ -525,7 +580,7 @@ private struct RecentProjectRow: View {
         HStack(spacing: 8) {
             Button(action: onSelect) {
                 HStack(spacing: 12) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "movieclapper")
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : (project.captureMode == .camera ? "person.crop.square" : "movieclapper"))
                         .font(.title3)
                         .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
                         .frame(width: 24)
@@ -593,6 +648,7 @@ private struct EditorPane: View {
         Group {
             if let selectedProject = appState.selectedProject {
                 EditorView(project: selectedProject)
+                    .id(selectedProject.id)
             } else {
                 VStack(spacing: 8) {
                     Image(systemName: "scissors")

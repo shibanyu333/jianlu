@@ -22,6 +22,20 @@ struct RecordingControlBarView: View {
             if overlay.isFinishing {
                 finishingIndicator
             } else {
+                Button {
+                    overlay.requestStop()
+                } label: {
+                    Label(tr("停止录制", "Stop recording"), systemImage: "stop.fill")
+                        .font(.callout.weight(.semibold))
+                        .padding(.horizontal, 4)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .tint(.red)
+                .fixedSize()
+                .accessibilityIdentifier("stopRecording")
                 controlRow
             }
         }
@@ -49,9 +63,6 @@ struct RecordingControlBarView: View {
             HStack(spacing: 8) {
                 ControlBarButton(title: overlay.isPaused ? tr("继续", "Resume") : tr("暂停", "Pause"), symbol: overlay.isPaused ? "play.fill" : "pause.fill", isActive: overlay.isPaused) {
                     overlay.requestTogglePause()
-                }
-                ControlBarButton(title: tr("结束", "Stop"), symbol: "stop.fill", isActive: true, tint: .red) {
-                    overlay.requestStop()
                 }
 
                 Divider()
@@ -227,7 +238,6 @@ private struct ControlBarButton: View {
     let title: String
     let symbol: String
     let isActive: Bool
-    var tint: Color = .accentColor
     var isDisabled = false
     let action: () -> Void
 
@@ -242,7 +252,7 @@ private struct ControlBarButton: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(isActive ? .white : .primary)
-        .background(isActive ? tint : Color.clear, in: RoundedRectangle(cornerRadius: 7))
+        .background(isActive ? Color.accentColor : Color.clear, in: RoundedRectangle(cornerRadius: 7))
         .opacity(isDisabled ? 0.45 : 1)
         .disabled(isDisabled)
         .help(title)

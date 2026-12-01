@@ -599,6 +599,7 @@ final class CaptureRegionSelectionModel: ObservableObject {
 
 struct CaptureRegionSelectionView: View {
     @ObservedObject var model: CaptureRegionSelectionModel
+    let microphoneMonitor: SelectionMicrophoneMonitor
     @State private var dragStart: CGPoint?
     @State private var isManualScreenshotSelection = false
     @FocusState private var textFieldFocused: Bool
@@ -746,6 +747,7 @@ struct CaptureRegionSelectionView: View {
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
             .shadow(radius: 12)
 
+            SelectionMicrophoneLevel(monitor: microphoneMonitor)
             Text(model.purpose.hint)
                 .font(.caption)
                 .foregroundStyle(.white.opacity(0.86))
@@ -793,6 +795,29 @@ struct CaptureRegionSelectionView: View {
         // The editing toolbar carries a hint line, so it needs more room than the bare row.
         let y = belowY + 56 < size.height ? belowY : max(52, aboveY)
         return CGPoint(x: x, y: y)
+    }
+}
+
+private struct SelectionMicrophoneLevel: View {
+    @ObservedObject var monitor: SelectionMicrophoneMonitor
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "mic")
+            Text(monitor.caption)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            ProgressView(value: monitor.level)
+                .progressViewStyle(.linear)
+                .frame(width: 88)
+        }
+        .font(.caption)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tr("麦克风输入电平", "Microphone input level"))
+        .accessibilityValue(monitor.caption + ", " + monitor.level.formatted(.percent.precision(.fractionLength(0))))
     }
 }
 

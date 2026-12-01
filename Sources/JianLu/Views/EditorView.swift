@@ -4,7 +4,7 @@ import SwiftUI
 
 struct EditorView: View {
     @EnvironmentObject private var appState: AppState
-    @State private var playheadRatio = 0.5
+    @StateObject private var playback = EditorPlayback()
     @State private var selectedSegmentID: UUID?
 
     let project: RecordingProject
@@ -26,6 +26,7 @@ struct EditorView: View {
                 } label: {
                     Label(tr("打开当前视频", "Open video"), systemImage: "play.rectangle")
                 }
+                .disabled(appState.isRenderingPreview(for: project) || appState.activeExportProjectID == project.id)
                 Button {
                     appState.exportProject(project.id)
                 } label: {
@@ -63,23 +64,36 @@ struct EditorView: View {
 
             // The player owns whatever height the pane has left; the controls below keep
             // their intrinsic size so they never get squeezed out of the workspace.
-            PlayerPreview(url: appState.previewURL(for: project))
+            PlayerPreview(player: playback.player)
                 .frame(minHeight: 200, maxHeight: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 8))
 
             VStack(alignment: .leading, spacing: 8) {
-                Slider(value: $playheadRatio, in: 0...1)
+                if let error = playback.errorMessage {
+                    Text(tr("无法播放剪辑预览：", "Could not play the edit: ") + error)
+                        .font(.callout)
+                }
                 HStack {
-                    Text(tr("播放头：", "Playhead: ") + "\(Int(playheadRatio * max(1, project.duration)))" + tr(" 秒", "s"))
+                    Text(tr("播放头：", "Playhead: ") + Duration.seconds(playback.playhead).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1, fractionalSecondsLength: 1))))
+                        .monospacedDigit()
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
                     Button {
-                        appState.splitProject(project.id, atExportRatio: playheadRatio)
+                        appState.restoreTimeline(project.id)
+                    } label: {
+                        Label(tr("撤销剪辑", "Undo edit"), systemImage: "arrow.uturn.backward")
+                    }
+                    .labelStyle(.iconOnly)
+                    .help(tr("撤销剪辑 (⌘Z)", "Undo edit (⌘Z)"))
+                    .disabled(!appState.canUndoEdit(project.id))
+                    Button {
+                        playback.player.pause()
+                        appState.splitProject(project.id, atExportTime: playback.currentTime)
                     } label: {
                         Label(tr("分割", "Split"), systemImage: "scissors")
                     }
-                    .disabled(appState.isExporting || !project.timeline.canSplit(atExportRatio: playheadRatio))
+                    .disabled(appState.isExporting || !playback.isLoaded || !project.timeline.canSplit(atExportTime: playback.playhead))
                     Button {
                         if let selectedSegmentID {
                             appState.deleteSegment(selectedSegmentID, in: project.id)
@@ -91,7 +105,12 @@ struct EditorView: View {
                 }
             }
 
-            SegmentStripView(segments: project.timeline.segments, selectedSegmentID: $selectedSegmentID)
+            SegmentStripView(segments: project.timeline.segments, selectedSegmentID: $selectedSegmentID) { segment in
+                if playback.isLoaded, let start = project.timeline.exportTime(forSourceTime: segment.sourceStart) {
+                    playback.player.pause()
+                    playback.player.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+                }
+            }
 
             if let exportMessage = appState.exportMessage(for: project) {
                 Text(exportMessage)
@@ -101,6 +120,11 @@ struct EditorView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: PreviewSource(url: appState.previewURL(for: project), timeline: project.timeline)) {
+            await playback.load(project: project, url: appState.previewURL(for: project))
+        }
+        .focusedSceneValue(\.editingProjectID, project.id)
+        .onDisappear { playback.close() }
         .onAppear {
             ensureSelectedSegment()
         }
@@ -121,62 +145,57 @@ struct EditorView: View {
     }
 }
 
-private struct PlayerPreview: NSViewRepresentable {
+private struct PreviewSource: Equatable {
     let url: URL
+    let timeline: EditTimeline
+}
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(url: url)
-    }
+private struct PlayerPreview: NSViewRepresentable {
+    let player: AVPlayer
 
     func makeNSView(context: Context) -> AVPlayerView {
-        let playerView = AVPlayerView()
-        playerView.controlsStyle = .floating
-        playerView.videoGravity = .resizeAspect
-        playerView.player = AVPlayer(url: url)
-        return playerView
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        view.showsFrameSteppingButtons = true
+        view.videoGravity = .resizeAspect
+        view.player = player
+        return view
     }
 
-    func updateNSView(_ playerView: AVPlayerView, context: Context) {
-        guard context.coordinator.url != url else { return }
-        context.coordinator.url = url
-        playerView.player = AVPlayer(url: url)
-    }
-
-    final class Coordinator {
-        var url: URL
-
-        init(url: URL) {
-            self.url = url
-        }
-    }
+    func updateNSView(_ view: AVPlayerView, context: Context) {}
 }
 
 private struct SegmentStripView: View {
     let segments: [EditSegment]
     @Binding var selectedSegmentID: UUID?
+    let onSelect: (EditSegment) -> Void
 
     var body: some View {
-        HStack(spacing: 4) {
-            ForEach(segments) { segment in
-                Button {
-                    selectedSegmentID = segment.id
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(Int(segment.duration.rounded()))" + tr(" 秒", "s"))
-                            .font(.caption.weight(.medium))
-                        Text("\(Int(segment.sourceStart))-\(Int(segment.sourceEnd))")
-                            .font(.caption2)
-                            .foregroundStyle(selectedSegmentID == segment.id ? .white.opacity(0.82) : .secondary)
+        ScrollView(.horizontal) {
+            HStack(spacing: 4) {
+                ForEach(segments) { segment in
+                    Button {
+                        selectedSegmentID = segment.id
+                        onSelect(segment)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(segment.duration.formatted(.number.precision(.fractionLength(0...1))) + tr(" 秒", "s"))
+                                .font(.caption.weight(.medium))
+                            Text("\(segment.sourceStart, format: .number.precision(.fractionLength(0...1)))–\(segment.sourceEnd, format: .number.precision(.fractionLength(0...1)))")
+                                .font(.caption2)
+                                .foregroundStyle(selectedSegmentID == segment.id ? .white.opacity(0.82) : .secondary)
+                        }
+                        .padding(8)
+                        .frame(minWidth: 64, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(selectedSegmentID == segment.id ? .white : .primary)
+                    .background(
+                        selectedSegmentID == segment.id ? Color.accentColor : Color.accentColor.opacity(0.16),
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(selectedSegmentID == segment.id ? .white : .primary)
-                .background(
-                    selectedSegmentID == segment.id ? Color.accentColor : Color.accentColor.opacity(0.16),
-                    in: RoundedRectangle(cornerRadius: 6)
-                )
             }
         }
     }

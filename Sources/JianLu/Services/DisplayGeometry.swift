@@ -1,4 +1,5 @@
 import AppKit
+import JianLuCore
 @preconcurrency import ScreenCaptureKit
 
 /// Point/pixel geometry of a captured display.
@@ -14,6 +15,11 @@ import AppKit
 /// output buffer size — are pixels.
 @MainActor
 enum DisplayGeometry {
+    static func display(in content: SCShareableContent, matching region: RecordingRegion?) -> SCDisplay? {
+        guard let region else { return content.displays.first }
+        return content.displays.first { $0.displayID == region.displayID }
+    }
+
     static func pointSize(for display: SCDisplay) -> CGSize {
         screen(for: display)?.frame.size ?? CGSize(width: display.width, height: display.height)
     }

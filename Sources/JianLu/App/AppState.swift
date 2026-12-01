@@ -14,7 +14,7 @@ final class AppState: ObservableObject {
     /// is true; otherwise the app is on the listen-only fallback and can neither
     /// replace nor block the system ⇧⌘3/4/5 behavior.
     @Published var captureShortcutInterceptionActive = false
-    @Published var cameraEnabled = true {
+    @Published var cameraEnabled = RecordingPreferences.defaults.cameraEnabled {
         didSet {
             guard preferences.cameraEnabled != cameraEnabled else { return }
             preferences.cameraEnabled = cameraEnabled
@@ -24,10 +24,14 @@ final class AppState: ObservableObject {
     @Published var permissionSnapshot = PermissionService.snapshot()
     @Published var recentProjects: [RecordingProject] = AppState.loadRecentProjects() {
         didSet {
+            if recentProjects.count < oldValue.count || recentProjects.first?.id != oldValue.first?.id {
+                editHistories = editHistories.filter { id, _ in recentProjects.contains { $0.id == id } }
+            }
             AppState.saveRecentProjects(recentProjects)
         }
     }
     @Published var lastErrorMessage: String?
+    private var editHistories: [UUID: TimelineEditHistory] = [:]
     @Published var selectedProjectID: UUID?
     @Published var exportMessages: [UUID: String] = [:]
     @Published var isExporting = false
@@ -41,6 +45,13 @@ final class AppState: ObservableObject {
     @Published var isPreparingScreenshot = false
     @Published var isSelectingScreenshot = false
     @Published var isPaused = false
+    /// Which kind of take is starting, running or stopping; nil when idle. Screen and
+    /// camera-only takes are mutually exclusive — they share the camera, the microphone
+    /// and the pause clock.
+    @Published private(set) var activeCaptureMode: RecordingCaptureMode?
+    @Published private(set) var isCameraStudioOpen = false
+    /// The camera take that was just saved, so the studio can offer to open it.
+    @Published private(set) var lastCameraTakeProjectID: UUID?
     /// Mirrors the macOS login item state; macOS owns it, so this is refreshed rather
     /// than persisted alongside the other preferences.
     @Published var launchAtLoginState: LaunchAtLoginService.State = .disabled
@@ -49,6 +60,12 @@ final class AppState: ObservableObject {
     @Published var preferences: RecordingPreferences = AppState.loadPreferences() {
         didSet {
             AppState.savePreferences(preferences)
+            if isSelectingRegion && (preferences.microphoneEnabled != oldValue.microphoneEnabled || preferences.microphoneDeviceID != oldValue.microphoneDeviceID) {
+                regionSelectionController.microphoneMonitor.start(enabled: preferences.microphoneEnabled, preferredID: preferences.microphoneDeviceID)
+            }
+            if preferences.cameraBackgroundStyle != .original {
+                lastCameraBackgroundReplacement = preferences.cameraBackgroundStyle
+            }
             L10n.setLanguage(preferences.language)
             syncCameraPreferences(preferences)
             overlayService.zoomMouseButton = preferences.zoomMouseButton
@@ -61,11 +78,11 @@ final class AppState: ObservableObject {
     let microphoneCaptureService = MicrophoneCaptureService()
     let overlayService = OverlayService()
     private let screenshotCaptureService = ScreenshotCaptureService()
-    private let exportService = ExportService()
-    private let previewExportService = ExportService()
+    private var exportTask: Task<Void, Never>?
     private let hotkeyService = HotkeyService()
     private let regionSelectionController = CaptureRegionSelectionWindowController()
     private let captureToast = CaptureToastWindowController()
+    private lazy var cameraStudioController = CameraStudioWindowController(appState: self)
     private var statusBarController: StatusBarController?
     private static let preferencesKey = "com.local.JianLu.recordingPreferences"
     private static let recentProjectLimit = 20
@@ -79,15 +96,20 @@ final class AppState: ObservableObject {
     /// The still captured the instant a screenshot was triggered; the selection is made
     /// on it and the final image is cropped out of it. Nil when the freeze preference is
     /// off or the grab failed, in which case the live screen is captured on confirm.
-    private var frozenScreenshotImage: CGImage?
+    private var frozenScreenshot: (image: CGImage, region: RecordingRegion)?
     /// A stop pressed before the recording finished starting; honoured once it is up.
-    private var stopRequestedDuringStartup = false
+    @Published private(set) var stopRequestedDuringStartup = false
     private var recordingStartedAt: Date?
     private var pauseStartedAt: TimeInterval?
     private var pausedRanges: [(start: TimeInterval, end: TimeInterval)] = []
     private var renderedPreviewTasks: [UUID: Task<Void, Never>] = [:]
+    /// The replacement last picked, so switching 替换 back on returns to it.
+    private var lastCameraBackgroundReplacement: CameraBackgroundStyle = .office
 
     init() {
+        if preferences.cameraBackgroundStyle != .original {
+            lastCameraBackgroundReplacement = preferences.cameraBackgroundStyle
+        }
         L10n.setLanguage(preferences.language)
         // The default was evaluated before the language was known.
         statusMessage = tr("准备录制客户方案讲解", "Ready to record")
@@ -100,9 +122,6 @@ final class AppState: ObservableObject {
         launchAtLoginState = LaunchAtLoginService.state
         startHotkeyMonitoring()
         statusBarController = StatusBarController(appState: self)
-        if let firstProject = recentProjects.first {
-            ensureRenderedPreview(for: firstProject)
-        }
     }
 
     private func startHotkeyMonitoring() {
@@ -244,13 +263,18 @@ final class AppState: ObservableObject {
         isPreparingScreenshot = true
         statusMessage = tr("正在截取全屏...", "Capturing the full screen…")
         Task {
-            await captureFullScreenshot()
+            await beginScreenshotSelection(fullScreen: true)
         }
     }
 
     func toggleCameraIntent() {
         guard !isStartingRecording else {
             statusMessage = tr("正在启动录制，请稍候", "Starting the recording…")
+            return
+        }
+
+        if activeCaptureMode == .camera {
+            statusMessage = tr("摄像头模式下整个画面就是摄像头，没有头像框可开关", "In camera mode the camera is the whole picture — there is no bubble to toggle")
             return
         }
 
@@ -298,6 +322,7 @@ final class AppState: ObservableObject {
     private func syncCameraPreferences(_ preferences: RecordingPreferences) {
         overlayService.setCameraLayout(frame: preferences.cameraFrame, shape: preferences.cameraShape)
         syncCameraProcessingPreferences(preferences)
+        syncStudioMicrophoneMonitoring()
     }
 
     private func syncCameraProcessingPreferences(_ preferences: RecordingPreferences) {
@@ -312,6 +337,18 @@ final class AppState: ObservableObject {
         activeRecordingPreferences.cameraBeauty = preferences.cameraBeauty
         activeRecordingPreferences.cameraBackgroundImagePath = preferences.cameraBackgroundImagePath
         self.activeRecordingPreferences = activeRecordingPreferences
+    }
+
+    var microphoneEnabledForCurrentTake: Bool {
+        activeRecordingPreferences?.microphoneEnabled ?? preferences.microphoneEnabled
+    }
+
+    var noiseReductionForCurrentTake: Bool {
+        activeRecordingPreferences?.microphoneNoiseReductionEnabled ?? preferences.microphoneNoiseReductionEnabled
+    }
+
+    var missingRecordingPermissions: [String] {
+        permissionSnapshot.missingDescriptions(cameraEnabled: cameraEnabled, microphoneEnabled: preferences.microphoneEnabled)
     }
 
     func requestPermissions() {
@@ -331,10 +368,10 @@ final class AppState: ObservableObject {
                 microphoneEnabled: preferences.microphoneEnabled
             )
             restartHotkeyMonitoringIfAuthorized()
-            if permissionSnapshot.missingDescriptions.isEmpty {
+            if missingRecordingPermissions.isEmpty {
                 statusMessage = tr("权限已就绪，可以开始录制", "All permissions granted — ready to record")
             } else {
-                statusMessage = tr("还缺少权限：", "Still missing: ") + permissionSnapshot.missingDescriptions.joined(separator: tr("、", ", "))
+                statusMessage = tr("还缺少权限：", "Still missing: ") + missingRecordingPermissions.joined(separator: tr("、", ", "))
             }
         }
     }
@@ -389,6 +426,8 @@ final class AppState: ObservableObject {
         statusMessage = tr("拖拽选择录制区域，然后点击“开始录制”", "Drag to pick the recording area, then press Start")
         regionSelectionController.show(
             initialRegion: preferences.lastSelectedRegion,
+            microphoneEnabled: preferences.microphoneEnabled,
+            microphoneDeviceID: preferences.microphoneDeviceID,
             onStart: { [weak self] region in
                 Task { @MainActor [weak self] in
                     await self?.startRecording(region: region)
@@ -408,62 +447,7 @@ final class AppState: ObservableObject {
         AppWindowUtility.restoreMainWindows()
     }
 
-    private func beginScreenshotSelection() async {
-        refreshPermissions()
-        guard permissionSnapshot.screenRecordingGranted else {
-            PermissionService.requestScreenRecordingAccess()
-            refreshPermissions()
-            isPreparingScreenshot = false
-            statusMessage = tr("请在系统设置中允许“简录”屏幕录制权限，然后重新打开 App 再截图", "Allow Screen Recording for JianLu in System Settings, then reopen the app to capture")
-            lastErrorMessage = tr("截图需要屏幕录制权限。macOS 授权后通常需要重新打开 App。", "Screenshots need Screen Recording access. macOS usually applies it only after a relaunch.")
-            return
-        }
-
-        // Freeze first, before any 简录 UI is on screen, so the still is the moment the
-        // shortcut fired rather than whatever the screen drifts to during selection.
-        await captureFrozenScreenIfNeeded()
-
-        isPreparingScreenshot = false
-        isSelectingScreenshot = true
-        lastErrorMessage = nil
-        statusMessage = frozenScreenshotImage == nil
-            ? tr("拖拽选择截图区域，或单击自动框选的窗口", "Drag to select an area, or click a highlighted window")
-            : tr("画面已冻结：拖拽选择截图区域，或单击自动框选的窗口", "Screen frozen — drag to select an area, or click a highlighted window")
-        // Remember where the focus came from before the panel activates 简录, so the
-        // screen goes back to the app the user was in once the screenshot is done.
-        AppWindowUtility.beginCaptureSession()
-        showScreenshotSelectionPanel(initialRegion: nil)
-    }
-
-    /// Grab the still the region selection will be made on. Failure is not fatal — the
-    /// screenshot simply falls back to capturing the live screen on confirm.
-    private func captureFrozenScreenIfNeeded() async {
-        frozenScreenshotImage = nil
-        guard preferences.screenshotFreezesScreen,
-              let fullScreenRegion = regionSelectionController.preferredFullScreenRegion() else {
-            return
-        }
-
-        do {
-            frozenScreenshotImage = try await screenshotCaptureService.captureFrozenScreen(
-                region: fullScreenRegion,
-                includeAppWindows: preferences.includeAppInterface
-            )
-        } catch {
-            frozenScreenshotImage = nil
-        }
-    }
-
-    private func cancelScreenshotSelection() {
-        AppWindowUtility.endCaptureSession()
-        regionSelectionController.hide()
-        frozenScreenshotImage = nil
-        isSelectingScreenshot = false
-        isPreparingScreenshot = false
-        statusMessage = tr("已取消截图", "Screenshot cancelled")
-    }
-
-    private func captureFullScreenshot() async {
+    private func beginScreenshotSelection(fullScreen: Bool = false) async {
         refreshPermissions()
         guard permissionSnapshot.screenRecordingGranted else {
             PermissionService.requestScreenRecordingAccess()
@@ -481,23 +465,50 @@ final class AppState: ObservableObject {
             return
         }
 
-        await captureFrozenScreenIfNeeded()
+        frozenScreenshot = nil
+        if preferences.screenshotFreezesScreen,
+           let image = try? await screenshotCaptureService.captureFrozenScreen(
+               region: fullScreenRegion,
+               includeAppWindows: preferences.includeAppInterface
+           ) {
+            frozenScreenshot = (image, fullScreenRegion)
+        }
 
         isPreparingScreenshot = false
+        guard let screen = regionSelectionController.screen(matching: fullScreenRegion) else {
+            frozenScreenshot = nil
+            statusMessage = tr("显示器已变更，请重新截图", "The display changed. Take the screenshot again.")
+            lastErrorMessage = statusMessage
+            return
+        }
         isSelectingScreenshot = true
         lastErrorMessage = nil
-        statusMessage = tr("正在截取全屏...", "Capturing the full screen…")
+        statusMessage = frozenScreenshot == nil
+            ? tr("拖拽选择截图区域，或单击自动框选的窗口", "Drag to select an area, or click a highlighted window")
+            : tr("画面已冻结：拖拽选择截图区域，或单击自动框选的窗口", "Screen frozen — drag to select an area, or click a highlighted window")
         AppWindowUtility.beginCaptureSession()
-        showScreenshotSelectionPanel(initialRegion: fullScreenRegion)
-        regionSelectionController.beginCapturePhase()
-        await captureScreenshot(region: fullScreenRegion, rememberRegion: false)
+        showScreenshotSelectionPanel(initialRegion: fullScreen ? fullScreenRegion : nil, on: screen)
+        if fullScreen {
+            regionSelectionController.beginCapturePhase()
+            await captureScreenshot(region: fullScreenRegion, rememberRegion: false)
+        }
     }
 
-    private func showScreenshotSelectionPanel(initialRegion: RecordingRegion?) {
+    private func cancelScreenshotSelection() {
+        AppWindowUtility.endCaptureSession()
+        regionSelectionController.hide()
+        frozenScreenshot = nil
+        isSelectingScreenshot = false
+        isPreparingScreenshot = false
+        statusMessage = tr("已取消截图", "Screenshot cancelled")
+    }
+
+    private func showScreenshotSelectionPanel(initialRegion: RecordingRegion?, on screen: NSScreen) {
         regionSelectionController.show(
             initialRegion: initialRegion,
+            on: screen,
             purpose: .screenshot,
-            frozenScreen: frozenScreenshotImage,
+            frozenScreen: frozenScreenshot?.image,
             onStart: { [weak self] region in
                 Task { @MainActor [weak self] in
                     await self?.captureScreenshot(region: region, rememberRegion: true)
@@ -526,15 +537,15 @@ final class AppState: ObservableObject {
 
         // Frozen path: the pixels were already grabbed when the shortcut fired, so just
         // crop them. Nothing has to be hidden and no settle delay is needed.
-        if let frozenScreenshotImage,
+        if let frozenScreenshot,
            let region,
-           let displayPointSize = regionSelectionController.pointSize(forDisplayID: region.displayID),
+           region.displayID == frozenScreenshot.region.displayID,
            let cropped = screenshotCaptureService.crop(
-               frozenScreenshotImage,
+               frozenScreenshot.image,
                to: region,
-               displayPointSize: displayPointSize
+               displayPointSize: CGSize(width: frozenScreenshot.region.width, height: frozenScreenshot.region.height)
            ) {
-            self.frozenScreenshotImage = nil
+            self.frozenScreenshot = nil
             regionSelectionController.beginEditing(image: cropped)
             isSelectingScreenshot = true
             statusMessage = tr("截图已就绪，可标注、涂鸦、添加文字或马赛克", "Screenshot ready — annotate, add text or mosaic")
@@ -542,7 +553,7 @@ final class AppState: ObservableObject {
             return
         }
 
-        frozenScreenshotImage = nil
+        frozenScreenshot = nil
         // Live path: the selection overlay has to get out of the frame first.
         regionSelectionController.hideForCapture()
         statusMessage = tr("正在生成截图...", "Building the screenshot…")
@@ -588,7 +599,7 @@ final class AppState: ObservableObject {
         // popping up in the user's face after every screenshot.
         AppWindowUtility.endCaptureSession(showingMainWindow: showingMainWindow)
         regionSelectionController.hide()
-        frozenScreenshotImage = nil
+        frozenScreenshot = nil
         isSelectingScreenshot = false
         isPreparingScreenshot = false
     }
@@ -721,8 +732,10 @@ final class AppState: ObservableObject {
         regionSelectionController.hide()
         isSelectingRegion = false
         isStartingRecording = true
+        activeCaptureMode = .screen
         stopRequestedDuringStartup = false
         statusMessage = tr("正在启动录制...", "Starting the recording…")
+        await regionSelectionController.microphoneMonitor.waitForRelease()
         preferences.lastSelectedRegion = region
         let recordingPreferences = preferences
         activeRecordingPreferences = recordingPreferences
@@ -767,6 +780,7 @@ final class AppState: ObservableObject {
 
             let microphoneAuthorized = permissionSnapshot.microphoneGranted
             if recordingPreferences.microphoneEnabled && !microphoneAuthorized {
+                actualRecordingPreferences.microphoneEnabled = false
                 microphoneNoiseReductionEnabledForRecording = false
                 actualRecordingPreferences.microphoneNoiseReductionEnabled = false
                 startupWarnings.append(tr("麦克风未授权，本次不录制讲解声音。可在系统设置 → 隐私与安全性 → 麦克风 授权后重新录制。", "Microphone access denied — no narration in this recording. Grant it in System Settings › Privacy & Security › Microphone."))
@@ -838,14 +852,16 @@ final class AppState: ObservableObject {
             overlayService.setPaused(false)
             isStartingRecording = false
             isRecording = true
-            await captureService.waitForFirstScreenFrame()
-            overlayService.prewarmZoomPreview()
             lastErrorMessage = startupWarnings.isEmpty ? nil : startupWarnings.joined(separator: "\n")
             statusMessage = startupWarnings.isEmpty ? tr("录制中：顶部快捷栏可暂停或结束录制", "Recording — use the floating bar to pause or stop") : tr("录制中：部分设备已自动降级", "Recording — some devices were skipped")
             if stopRequestedDuringStartup {
                 stopRequestedDuringStartup = false
                 await stopRecording()
+                return
             }
+            await captureService.waitForFirstScreenFrame()
+            guard isRecording, !isStoppingRecording, recordingStartedAt == startedAt else { return }
+            overlayService.prewarmZoomPreview()
         } catch {
             if captureService.isRecording {
                 try? await captureService.stopDisplayRecording()
@@ -874,6 +890,7 @@ final class AppState: ObservableObject {
             lastErrorMessage = error.localizedDescription
             statusMessage = tr("启动录制失败：", "Could not start recording: ") + error.localizedDescription
             isRecording = false
+            activeCaptureMode = nil
         }
     }
 
@@ -887,6 +904,11 @@ final class AppState: ObservableObject {
         statusMessage = tr("正在停止录制...", "Stopping the recording…")
         defer {
             isStoppingRecording = false
+        }
+
+        if activeCaptureMode == .camera {
+            await stopCameraRecording()
+            return
         }
 
         do {
@@ -915,7 +937,8 @@ final class AppState: ObservableObject {
                 }
             }
 
-            if let screenURL = activeScreenRecordingURL {
+            let stoppedScreenURL = activeScreenRecordingURL
+            if let screenURL = stoppedScreenURL {
                 let measuredDuration = await videoDuration(for: screenURL)
                 let fallbackDuration = Date().timeIntervalSince(recordingStartedAt ?? Date())
                 let duration = max(0.1, measuredDuration ?? fallbackDuration)
@@ -938,7 +961,6 @@ final class AppState: ObservableObject {
                     recentProjects.insert(project, at: 0)
                     recentProjects = Array(recentProjects.prefix(Self.recentProjectLimit))
                     selectedProjectID = project.id
-                    refreshRenderedPreview(for: project)
                 }
             }
 
@@ -954,6 +976,7 @@ final class AppState: ObservableObject {
             overlayService.endRecording()
             isRecording = false
             isPaused = false
+            activeCaptureMode = nil
             let messages = stopWarnings + [noExportableSegmentMessage].compactMap { $0 }
             lastErrorMessage = messages.isEmpty ? nil : messages.joined(separator: "\n")
             if noExportableSegmentMessage != nil {
@@ -968,6 +991,12 @@ final class AppState: ObservableObject {
             // an error to read.
             if preferences.openMainWindowAfterRecording {
                 AppWindowUtility.restoreMainWindows()
+            } else if let stoppedScreenURL {
+                captureToast.show(
+                    title: noExportableSegmentMessage == nil ? tr("录屏已保存", "Recording saved") : tr("原始录屏已保存", "Raw recording saved"),
+                    detail: stoppedScreenURL.lastPathComponent,
+                    revealing: stoppedScreenURL
+                )
             }
         } catch {
             if cameraCaptureService.hasActiveRecording {
@@ -976,12 +1005,9 @@ final class AppState: ObservableObject {
             if microphoneCaptureService.hasActiveRecording {
                 try? microphoneCaptureService.stopRecording()
             }
-            deleteUnusedSidecarRecordings()
-            // The screen `.mov` is written to disk independently of this failure and
-            // is NOT deleted here, but its finalization state is unknown after a stop
-            // error, so we don't add a possibly-broken file to the project library.
-            // Surface its path instead so the recording isn't silently lost.
-            let orphanedScreenURL = activeScreenRecordingURL
+            // Keep all available source tracks if the system could not confirm the movie.
+            let recoveryURLs = [activeScreenRecordingURL, activeCameraRecordingURL, activeMicrophoneRecordingURL]
+                .compactMap { $0 }.filter { FileManager.default.fileExists(atPath: $0.path) }
             activeScreenRecordingURL = nil
             activeCameraRecordingURL = nil
             activeMicrophoneRecordingURL = nil
@@ -994,11 +1020,12 @@ final class AppState: ObservableObject {
             overlayService.endRecording()
             isRecording = false
             isPaused = false
+            activeCaptureMode = nil
             AppWindowUtility.restoreMainWindows()
-            if let orphanedScreenURL {
-                lastErrorMessage = error.localizedDescription + tr("\n原始录屏已保留，可手动打开：", "\nThe raw screen recording was kept and can be opened manually: ") + orphanedScreenURL.path
-            } else {
-                lastErrorMessage = error.localizedDescription
+            lastErrorMessage = error.localizedDescription
+            if !recoveryURLs.isEmpty {
+                lastErrorMessage = error.localizedDescription + tr("\n可检查以下原始文件：\n", "\nAvailable source files:\n")
+                    + recoveryURLs.map(\.path).joined(separator: "\n")
             }
             statusMessage = tr("停止录制失败：", "Could not stop recording: ") + error.localizedDescription
         }
@@ -1032,6 +1059,344 @@ final class AppState: ObservableObject {
         statusMessage = overlayService.zoomClickModeEnabled
             ? tr("鼠标放大已开启，按住鼠标左键即可放大重点区域", "Mouse zoom on — hold the left button to magnify")
             : tr("鼠标放大已关闭", "Mouse zoom off")
+    }
+
+    // MARK: - Camera-only takes
+
+    /// Opens the camera studio: a big live picture of exactly what a camera-only take
+    /// records, with the devices, background and retouch beside it. The take itself is
+    /// started from there, once the presenter has seen themselves.
+    func openCameraStudioIntent() {
+        guard activeCaptureMode != .screen else {
+            statusMessage = tr("正在录屏，结束后再用摄像头模式", "A screen recording is running — finish it before using camera mode")
+            return
+        }
+        guard !isPreparingRegionSelection, !isSelectingRegion, !isPreparingScreenshot, !isSelectingScreenshot else {
+            statusMessage = tr("请先完成或取消当前的区域选择或截图", "Finish or cancel the current selection or screenshot first")
+            return
+        }
+        cameraStudioController.show()
+        guard !isCameraStudioOpen else { return }
+        isCameraStudioOpen = true
+        lastCameraTakeProjectID = nil
+        activateCameraStudioPreview()
+    }
+
+    /// Asks for the camera (and microphone) and, once allowed, keeps the studio's
+    /// picture and level meter live. The studio's "allow" button retries through here.
+    func activateCameraStudioPreview() {
+        Task {
+            permissionSnapshot = await PermissionService.requestMediaAccess(
+                cameraEnabled: true,
+                microphoneEnabled: preferences.microphoneEnabled
+            )
+            guard isCameraStudioOpen else { return }
+            guard permissionSnapshot.cameraGranted else {
+                statusMessage = tr("摄像头未授权，摄像头模式无法使用", "Camera access is off — camera mode needs it")
+                lastErrorMessage = tr(
+                    "请在 系统设置 → 隐私与安全性 → 摄像头 中允许「简录」，然后回到这个窗口。",
+                    "Allow JianLu in System Settings › Privacy & Security › Camera, then come back to this window."
+                )
+                return
+            }
+            cameraCaptureService.setPreviewPinned(true)
+            syncStudioMicrophoneMonitoring()
+            if activeCaptureMode == nil {
+                statusMessage = tr("摄像头模式：确认画面和声音后点「开始录制」", "Camera mode — check your picture and sound, then press Record")
+            }
+        }
+    }
+
+    /// Called when the studio window closes. A running take ends and is kept — closing
+    /// a window must never throw footage away.
+    func cameraStudioDidClose() {
+        isCameraStudioOpen = false
+        if activeCaptureMode == .camera, isRecording || isStartingRecording {
+            toggleRecordingIntent()
+        }
+        cameraCaptureService.setMicrophoneMonitoring(false, preferredID: nil)
+        cameraCaptureService.setPreviewPinned(false)
+    }
+
+    /// The studio's record button: starts a camera take, or stops the one running.
+    func toggleCameraTakeIntent() {
+        if activeCaptureMode == .camera {
+            toggleRecordingIntent()
+            return
+        }
+        guard activeCaptureMode == nil, !isStartingRecording, !isStoppingRecording else { return }
+        // Claimed before the task runs, so a double click cannot start two takes.
+        isStartingRecording = true
+        activeCaptureMode = .camera
+        stopRequestedDuringStartup = false
+        Task {
+            await startCameraRecording()
+        }
+    }
+
+    /// The main window's camera button: stops a running camera take, otherwise opens
+    /// the studio, where takes are started while looking at the picture.
+    func cameraModeButtonIntent() {
+        if activeCaptureMode == .camera {
+            toggleRecordingIntent()
+        } else {
+            openCameraStudioIntent()
+        }
+    }
+
+    func openProjectInEditor(_ id: UUID) {
+        selectProject(id)
+        AppWindowUtility.restoreOrCreateMainWindow()
+    }
+
+    func openCameraPrivacySettings() {
+        PermissionService.openCameraSettings()
+    }
+
+    /// How much of the running camera take will end up in the movie: wall time minus
+    /// the paused stretches the export skips.
+    var cameraTakeElapsed: TimeInterval {
+        guard isRecording, activeCaptureMode == .camera else { return 0 }
+        let closedPauses = pausedRanges.reduce(0) { $0 + ($1.end - $1.start) }
+        let openPause = pauseStartedAt.map { max(0, currentRecordingTime - $0) } ?? 0
+        return max(0, currentRecordingTime - closedPauses - openPause)
+    }
+
+    /// Keeps the studio's level meter on the microphone the next take will use.
+    private func syncStudioMicrophoneMonitoring() {
+        let wantsMeter = isCameraStudioOpen
+            && preferences.microphoneEnabled
+            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        cameraCaptureService.setMicrophoneMonitoring(wantsMeter, preferredID: preferences.microphoneDeviceID)
+    }
+
+    /// A camera-only take. No screen capture and no Screen Recording permission: the
+    /// processed camera movie is the picture. Its sound goes into that same movie on
+    /// the camera session's clock, unless noise reduction is on — then the
+    /// voice-processing path records a separate track, lined up on capture host time
+    /// when the take stops.
+    private func startCameraRecording() async {
+        isStartingRecording = true
+        activeCaptureMode = .camera
+        lastCameraTakeProjectID = nil
+        statusMessage = tr("正在启动摄像头录制...", "Starting the camera recording…")
+
+        permissionSnapshot = await PermissionService.requestMediaAccess(
+            cameraEnabled: true,
+            microphoneEnabled: preferences.microphoneEnabled
+        )
+        let recordingPreferences = preferences
+        var actualRecordingPreferences = recordingPreferences
+        var startupWarnings: [String] = []
+        var recordsMicrophone = recordingPreferences.microphoneEnabled
+
+        switch RecordingPermissionGate.cameraRecordingDecision(
+            for: permissionSnapshot.recordingState,
+            microphoneEnabled: recordsMicrophone
+        ) {
+        case .allowed:
+            break
+        case .needsCameraPermission:
+            isStartingRecording = false
+            activeCaptureMode = nil
+            stopRequestedDuringStartup = false
+            statusMessage = tr("摄像头未授权，无法开始摄像头录制", "Camera access is off — the camera take cannot start")
+            lastErrorMessage = tr(
+                "请在 系统设置 → 隐私与安全性 → 摄像头 中允许「简录」。",
+                "Allow JianLu in System Settings › Privacy & Security › Camera."
+            )
+            return
+        case .recordsWithoutMicrophone:
+            recordsMicrophone = false
+            actualRecordingPreferences.microphoneEnabled = false
+            startupWarnings.append(tr("麦克风未授权，本次只录画面。可在系统设置 → 隐私与安全性 → 麦克风 授权后重新录制。", "Microphone access denied — recording picture only. Grant it in System Settings › Privacy & Security › Microphone and record again."))
+        }
+
+        activeRecordingPreferences = actualRecordingPreferences
+        activeCameraRecordingOffset = 0
+        activeMicrophoneRecordingOffset = 0
+        var microphoneStartedAt: Date?
+        var recordsMicrophoneInCameraMovie = false
+
+        if recordsMicrophone {
+            if recordingPreferences.microphoneNoiseReductionEnabled {
+                do {
+                    activeMicrophoneRecordingURL = try microphoneCaptureService.startRecording(preferences: recordingPreferences)
+                    microphoneStartedAt = Date()
+                    startupWarnings.append(contentsOf: microphoneCaptureService.startupWarnings)
+                } catch {
+                    activeMicrophoneRecordingURL = nil
+                    actualRecordingPreferences.microphoneNoiseReductionEnabled = false
+                    recordsMicrophoneInCameraMovie = true
+                    startupWarnings.append(contentsOf: microphoneCaptureService.startupWarnings)
+                    startupWarnings.append(tr("麦克风降噪不可用，已改用普通麦克风录制：", "Noise reduction unavailable — recording with the plain microphone: ") + error.localizedDescription)
+                }
+            } else {
+                recordsMicrophoneInCameraMovie = true
+            }
+            if recordsMicrophoneInCameraMovie,
+               !MediaDeviceCatalog.isAvailable(preferredID: recordingPreferences.microphoneDeviceID, mediaType: .audio) {
+                startupWarnings.append(tr("所选麦克风已断开，本次改用系统默认麦克风。", "The selected microphone is disconnected — recording with the system default microphone instead."))
+            }
+        }
+        if !MediaDeviceCatalog.isAvailable(preferredID: recordingPreferences.cameraDeviceID, mediaType: .video) {
+            startupWarnings.append(tr("所选摄像头已断开，本次改用系统默认摄像头。", "The selected camera is disconnected — recording with the system default camera instead."))
+        }
+
+        do {
+            let cameraURL = try await cameraCaptureService.startRecording(
+                preferences: recordingPreferences,
+                recordsMicrophone: recordsMicrophoneInCameraMovie
+            )
+            startupWarnings.append(contentsOf: cameraCaptureService.startupWarnings)
+            if recordsMicrophoneInCameraMovie && !cameraCaptureService.isRecordingMicrophone {
+                actualRecordingPreferences.microphoneEnabled = false
+            }
+            // The camera movie is the whole picture, so it takes the slot the timeline
+            // cuts; there is no separate camera track to overlay.
+            activeScreenRecordingURL = cameraURL
+            activeCameraRecordingURL = nil
+            let startedAt = Date()
+            recordingStartedAt = startedAt
+            activeMicrophoneRecordingOffset = microphoneStartedAt.map { startedAt.timeIntervalSince($0) } ?? 0
+            activeRecordingPreferences = actualRecordingPreferences
+            pauseStartedAt = nil
+            pausedRanges = []
+            isPaused = false
+            isStartingRecording = false
+            isRecording = true
+            lastErrorMessage = startupWarnings.isEmpty ? nil : startupWarnings.joined(separator: "\n")
+            statusMessage = startupWarnings.isEmpty
+                ? tr("摄像头录制中", "Recording the camera")
+                : tr("摄像头录制中：部分设备已自动降级", "Recording the camera — some devices were skipped")
+            if stopRequestedDuringStartup {
+                stopRequestedDuringStartup = false
+                await stopRecording()
+            }
+        } catch {
+            if microphoneCaptureService.hasActiveRecording {
+                try? microphoneCaptureService.stopRecording()
+            }
+            deleteUnusedSidecarRecordings()
+            finishCameraTake()
+            isStartingRecording = false
+            stopRequestedDuringStartup = false
+            lastErrorMessage = error.localizedDescription
+            statusMessage = tr("启动摄像头录制失败：", "Could not start the camera recording: ") + error.localizedDescription
+        }
+    }
+
+    private func stopCameraRecording() async {
+        closeActivePauseIfNeeded()
+        let projectPreferences = activeRecordingPreferences ?? preferences
+        let startedAt = recordingStartedAt
+        var stopWarnings: [String] = []
+        var noExportableSegmentMessage: String?
+        var savedProject: RecordingProject?
+
+        do {
+            try await cameraCaptureService.stopRecording()
+        } catch {
+            // The picture is the take; without it there is nothing left to keep.
+            if microphoneCaptureService.hasActiveRecording {
+                try? microphoneCaptureService.stopRecording()
+            }
+            deleteUnusedSidecarRecordings()
+            finishCameraTake()
+            lastErrorMessage = tr("摄像头视频保存失败：", "The camera video could not be saved: ") + error.localizedDescription
+            statusMessage = tr("摄像头录制失败", "The camera take failed")
+            syncStudioMicrophoneMonitoring()
+            return
+        }
+
+        var microphoneOffset = activeMicrophoneRecordingOffset
+        if microphoneCaptureService.hasActiveRecording {
+            do {
+                try microphoneCaptureService.stopRecording()
+                if let microphoneWriteWarning = microphoneCaptureService.lastWriteFailureMessage {
+                    stopWarnings.append(microphoneWriteWarning)
+                }
+                // Line the separate voice track up on when its first sound and the first
+                // frame were actually captured, not on when the start calls returned.
+                if let frameTime = cameraCaptureService.lastFirstFrameHostTime,
+                   let soundTime = microphoneCaptureService.lastFirstBufferHostTime {
+                    microphoneOffset = frameTime - soundTime
+                }
+            } catch {
+                activeMicrophoneRecordingURL = nil
+                stopWarnings.append(tr("降噪麦克风音轨保存失败，已保留画面：", "The noise-reduced audio could not be saved; the picture was kept: ") + error.localizedDescription)
+            }
+        }
+
+        if let cameraURL = activeScreenRecordingURL {
+            let measuredDuration = await videoDuration(for: cameraURL)
+            let fallbackDuration = Date().timeIntervalSince(startedAt ?? Date())
+            let duration = max(0.1, measuredDuration ?? fallbackDuration)
+            let timeline = timelineExcludingPausedRanges(duration: duration)
+            if timeline.segments.isEmpty {
+                noExportableSegmentMessage = tr("录制内容全部处于暂停状态，未生成剪辑项目。原始摄像头视频已保存：", "The whole take was paused, so no project was created. The raw camera video was kept: ") + cameraURL.path
+                deleteUnusedSidecarRecordings()
+            } else {
+                let project = RecordingProject(
+                    screenRecordingURL: cameraURL,
+                    cameraRecordingURL: nil,
+                    microphoneRecordingURL: activeMicrophoneRecordingURL,
+                    microphoneRecordingOffset: microphoneOffset,
+                    sourceDuration: duration,
+                    preferences: projectPreferences,
+                    events: [],
+                    timeline: timeline,
+                    captureMode: .camera
+                )
+                recentProjects.insert(project, at: 0)
+                recentProjects = Array(recentProjects.prefix(Self.recentProjectLimit))
+                selectedProjectID = project.id
+                savedProject = project
+            }
+        }
+
+        finishCameraTake()
+        lastCameraTakeProjectID = savedProject?.id
+        let messages = stopWarnings + [noExportableSegmentMessage].compactMap { $0 }
+        lastErrorMessage = messages.isEmpty ? nil : messages.joined(separator: "\n")
+        if noExportableSegmentMessage != nil {
+            statusMessage = tr("摄像头录制已停止，没有可导出的片段", "Camera take stopped — nothing to export")
+        } else {
+            statusMessage = stopWarnings.isEmpty
+                ? tr("摄像头录制已保存，可在主窗口剪辑和导出", "Camera take saved — edit and export it in the main window")
+                : tr("摄像头录制已保存，部分附加轨道已跳过", "Camera take saved — some extra tracks were skipped")
+        }
+        // Like screen takes, never pull the main window forward. With the studio still
+        // open its button offers the editor; with it closed, a toast confirms the save.
+        if !isCameraStudioOpen, let savedProject {
+            captureToast.show(
+                title: tr("摄像头录制已保存", "Camera take saved"),
+                detail: savedProject.screenRecordingURL.lastPathComponent,
+                revealing: savedProject.screenRecordingURL
+            )
+        }
+        syncStudioMicrophoneMonitoring()
+    }
+
+    /// Clears every piece of per-take state a camera take owns.
+    private func finishCameraTake() {
+        activeScreenRecordingURL = nil
+        activeCameraRecordingURL = nil
+        activeMicrophoneRecordingURL = nil
+        activeRecordingPreferences = nil
+        activeCameraRecordingOffset = 0
+        activeMicrophoneRecordingOffset = 0
+        recordingStartedAt = nil
+        pauseStartedAt = nil
+        pausedRanges = []
+        isRecording = false
+        isPaused = false
+        activeCaptureMode = nil
+        overlayService.setFinishing(false)
+    }
+
+    func setCameraBackgroundMode(_ mode: CameraBackgroundMode) {
+        preferences.setCameraBackgroundMode(mode, replacement: lastCameraBackgroundReplacement)
     }
 
     /// Pick a background picture. The file is copied into the app's support folder so a
@@ -1152,6 +1517,9 @@ final class AppState: ObservableObject {
     }
 
     private func handleHotkey(_ action: HotkeyAction) {
+        if activeCaptureMode == .camera, action.drivesScreenOverlay {
+            return
+        }
         switch action {
         case .takeScreenshot:
             takeScreenshotIntent()
@@ -1217,10 +1585,10 @@ final class AppState: ObservableObject {
     }
 
     func selectProject(_ id: UUID) {
-        selectedProjectID = id
-        if let project = recentProjects.first(where: { $0.id == id }) {
-            ensureRenderedPreview(for: project)
+        if let previous = selectedProjectID, previous != id {
+            cancelRenderedPreview(for: previous)
         }
+        selectedProjectID = id
     }
 
     /// Drops a finished recording from the library and moves everything it owns to the
@@ -1260,9 +1628,6 @@ final class AppState: ObservableObject {
         if selectedProjectID == id {
             selectedProjectID = recentProjects.first?.id
         }
-        if let nextProject = selectedProject {
-            ensureRenderedPreview(for: nextProject)
-        }
 
         if failedNames.isEmpty {
             statusMessage = tr("已移到废纸篓：", "Moved to Trash: ") + project.screenRecordingURL.lastPathComponent
@@ -1273,14 +1638,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    func splitProject(_ id: UUID, atExportRatio ratio: Double) {
+    func splitProject(_ id: UUID, atExportTime exportTime: TimeInterval) {
         guard !isExporting else {
             statusMessage = tr("正在导出，完成后再剪辑", "Exporting — edit again when it finishes")
             return
         }
         guard let index = recentProjects.firstIndex(where: { $0.id == id }) else { return }
-        let clampedRatio = min(max(0, ratio), 1)
-        let exportTime = recentProjects[index].timeline.totalExportDuration * clampedRatio
         guard recentProjects[index].timeline.canSplit(atExportTime: exportTime) else {
             statusMessage = tr("请选择片段中间位置再分割", "Pick a spot inside a clip to split it")
             return
@@ -1289,11 +1652,11 @@ final class AppState: ObservableObject {
             return
         }
 
+        let previous = recentProjects[index].timeline
         if recentProjects[index].timeline.split(at: sourceTime) {
-            recentProjects = recentProjects
-            exportMessages[id] = nil
-            refreshRenderedPreview(for: recentProjects[index], force: true)
-            statusMessage = tr("已在 ", "Split at ") + "\(Int(sourceTime))" + tr(" 秒处分割", "s")
+            editHistories[id, default: TimelineEditHistory()].record(previous)
+            didChangeTimeline(id)
+            statusMessage = tr("已分割于 ", "Split at ") + Duration.seconds(exportTime).formatted(.time(pattern: .minuteSecond(padMinuteToLength: 1, fractionalSecondsLength: 1)))
         }
     }
 
@@ -1308,14 +1671,32 @@ final class AppState: ObservableObject {
             return
         }
 
+        let previous = recentProjects[index].timeline
         if recentProjects[index].timeline.deleteSegment(id: segmentID) {
-            recentProjects = recentProjects
-            exportMessages[projectID] = nil
-            refreshRenderedPreview(for: recentProjects[index], force: true)
+            editHistories[projectID, default: TimelineEditHistory()].record(previous)
+            didChangeTimeline(projectID)
             statusMessage = tr("已删除选中片段", "Clip deleted")
         } else {
             statusMessage = tr("请选择要删除的片段", "Select a clip to delete")
         }
+    }
+
+    private func didChangeTimeline(_ id: UUID) {
+        exportMessages[id] = nil
+        invalidatePreview(for: id)
+    }
+
+    func canUndoEdit(_ id: UUID) -> Bool { !isExporting && editHistories[id]?.canUndo == true }
+    func canRedoEdit(_ id: UUID) -> Bool { !isExporting && editHistories[id]?.canRedo == true }
+
+    func restoreTimeline(_ id: UUID, redo: Bool = false) {
+        guard !isExporting, let index = recentProjects.firstIndex(where: { $0.id == id }) else { return }
+        let current = recentProjects[index].timeline
+        let restored = redo ? editHistories[id]?.redo(current: current) : editHistories[id]?.undo(current: current)
+        guard let restored else { return }
+        recentProjects[index].timeline = restored
+        didChangeTimeline(id)
+        statusMessage = redo ? tr("已重做剪辑", "Edit redone") : tr("已撤销剪辑", "Edit undone")
     }
 
     func exportProject(_ id: UUID) {
@@ -1330,17 +1711,20 @@ final class AppState: ObservableObject {
         exportProgress = 0
         isCancellingExport = false
         exportMessages[id] = tr("正在导出...", "Exporting…")
-        let progressTask = startExportProgressPolling(for: id)
-        Task {
+        exportTask = Task {
             defer {
-                progressTask.cancel()
+                exportTask = nil
                 exportProgress = 0
                 isCancellingExport = false
                 activeExportProjectID = nil
                 isExporting = false
             }
             do {
-                let outputURL = try await exportService.export(project: project)
+                let outputURL = try await ExportService.export(project: project) { progress in
+                    guard !self.isCancellingExport else { return }
+                    self.exportProgress = progress
+                    self.exportMessages[id] = tr("正在导出 ", "Exporting ") + "\(Int(progress * 100))%…"
+                }
                 if recentProjects.first(where: { $0.id == id }) == project {
                     deleteGeneratedPreviewIfNeeded(renderedPreviewURLs[id])
                     renderedPreviewURLs[id] = outputURL
@@ -1359,9 +1743,6 @@ final class AppState: ObservableObject {
                     exportMessages[id] = error.localizedDescription
                     statusMessage = tr("导出失败", "Export failed")
                 }
-                if let currentProject = recentProjects.first(where: { $0.id == id }) {
-                    ensureRenderedPreview(for: currentProject)
-                }
             }
         }
     }
@@ -1371,18 +1752,7 @@ final class AppState: ObservableObject {
         isCancellingExport = true
         exportMessages[id] = tr("正在取消导出...", "Cancelling the export…")
         statusMessage = tr("正在取消导出", "Cancelling the export")
-        exportService.cancelCurrentExport()
-    }
-
-    private func startExportProgressPolling(for id: UUID) -> Task<Void, Never> {
-        Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self, self.isExporting, self.activeExportProjectID == id else { return }
-                exportProgress = exportService.progress
-                exportMessages[id] = tr("正在导出 ", "Exporting ") + "\(Int(exportProgress * 100))%…"
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-        }
+        exportTask?.cancel()
     }
 
     func exportMessage(for project: RecordingProject) -> String? {
@@ -1390,7 +1760,19 @@ final class AppState: ObservableObject {
     }
 
     func openCurrentVideo(for project: RecordingProject) {
-        NSWorkspace.shared.open(previewURL(for: project))
+        guard !isRenderingPreview(for: project) else { return }
+        let url = previewURL(for: project)
+        if FileManager.default.fileExists(atPath: url.path) && (url != project.screenRecordingURL || !project.needsRenderedPreview) {
+            openVideoFile(url, for: project.id)
+            return
+        }
+        renderForExternalPlayer(project)
+    }
+
+    private func openVideoFile(_ url: URL, for id: UUID) {
+        if !NSWorkspace.shared.open(url) {
+            renderedPreviewMessages[id] = tr("无法打开视频文件。", "Could not open the video file.")
+        }
     }
 
     func previewURL(for project: RecordingProject) -> URL {
@@ -1405,33 +1787,27 @@ final class AppState: ObservableObject {
         renderedPreviewTasks[project.id] != nil
     }
 
-    private func refreshRenderedPreview(for project: RecordingProject, force: Bool = false) {
-        // Preview renders all share a single `previewExportService`, so at most one
-        // may run at a time. Cancel every in-flight preview (including other
-        // projects') before starting this one; otherwise two concurrent renders
-        // clobber each other's export session and progress reporting.
-        for inFlightProjectID in Array(renderedPreviewTasks.keys) {
-            cancelRenderedPreview(for: inFlightProjectID)
-        }
-        deleteGeneratedPreviewIfNeeded(renderedPreviewURLs[project.id])
-        renderedPreviewURLs[project.id] = nil
+    private func invalidatePreview(for id: UUID) {
+        cancelRenderedPreview(for: id)
+        deleteGeneratedPreviewIfNeeded(renderedPreviewURLs[id])
+        renderedPreviewURLs[id] = nil
+        renderedPreviewMessages[id] = nil
+    }
 
-        guard force || project.needsRenderedPreview else {
-            renderedPreviewMessages[project.id] = nil
-            return
-        }
-
-        renderedPreviewMessages[project.id] = tr("正在生成带缩放、标注和摄像头的效果预览...", "Rendering a preview with zoom, annotations and camera…")
+    private func renderForExternalPlayer(_ project: RecordingProject) {
+        invalidatePreview(for: project.id)
+        renderedPreviewMessages[project.id] = tr("正在为外部播放器准备视频…", "Preparing the video for the external player…")
         renderedPreviewTasks[project.id] = Task { [weak self] in
             guard let self else { return }
             do {
-                let outputURL = try await previewExportService.export(project: project, prefix: "preview")
+                let outputURL = try await ExportService.export(project: project, prefix: "preview", directory: FileManager.default.temporaryDirectory)
                 if Task.isCancelled {
                     deleteGeneratedPreviewIfNeeded(outputURL)
                     return
                 }
                 renderedPreviewURLs[project.id] = outputURL
-                renderedPreviewMessages[project.id] = tr("效果预览已生成，下面播放的是合成后的画面。", "Preview ready — the player below shows the composited result.")
+                renderedPreviewMessages[project.id] = nil
+                if selectedProject?.id == project.id { openVideoFile(outputURL, for: project.id) }
                 renderedPreviewTasks[project.id] = nil
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1441,22 +1817,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func ensureRenderedPreview(for project: RecordingProject) {
-        guard project.needsRenderedPreview else {
-            renderedPreviewMessages[project.id] = nil
-            return
-        }
-        guard renderedPreviewURLs[project.id] == nil,
-              renderedPreviewTasks[project.id] == nil else {
-            return
-        }
-        refreshRenderedPreview(for: project)
-    }
-
     private func cancelRenderedPreview(for projectID: UUID) {
         guard renderedPreviewTasks[projectID] != nil else { return }
         renderedPreviewTasks[projectID]?.cancel()
-        previewExportService.cancelCurrentExport()
         renderedPreviewTasks[projectID] = nil
         if renderedPreviewURLs[projectID] == nil {
             renderedPreviewMessages[projectID] = nil
@@ -1495,5 +1858,18 @@ final class AppState: ObservableObject {
         return base
             .appendingPathComponent("简录", isDirectory: true)
             .appendingPathComponent("projects.json")
+    }
+}
+
+private extension HotkeyAction {
+    /// Zoom, markup and bubble keys drive the screen recording's overlay. A camera take
+    /// has none, so during one they would only print misleading status lines.
+    var drivesScreenOverlay: Bool {
+        switch self {
+        case .takeScreenshot, .takeFullScreenshot, .toggleRecording:
+            false
+        default:
+            true
+        }
     }
 }

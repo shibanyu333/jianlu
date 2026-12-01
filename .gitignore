@@ -9,3 +9,4 @@
 *.m4v
 *.log
 /.codex/.tmp/
+/.claude/

@@ -551,7 +551,7 @@ final class OverlayService: ObservableObject {
     @MainActor
     private static func captureFallbackZoomImage(region: RecordingRegion?) async throws -> CGImage {
         let content = try await SCShareableContent.current
-        guard let display = display(in: content, matching: region) else {
+        guard let display = DisplayGeometry.display(in: content, matching: region) else {
             throw CaptureServiceError.noDisplay
         }
 
@@ -601,13 +601,6 @@ final class OverlayService: ObservableObject {
         )
         configuration.width = max(80, Int(outputSize.width.rounded()))
         configuration.height = max(80, Int(outputSize.height.rounded()))
-    }
-
-    private static func display(in content: SCShareableContent, matching region: RecordingRegion?) -> SCDisplay? {
-        guard let region else {
-            return content.displays.first
-        }
-        return content.displays.first { $0.displayID == region.displayID } ?? content.displays.first
     }
 
     @MainActor

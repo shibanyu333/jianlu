@@ -111,8 +111,9 @@ private struct RecordingSettingsTab: View {
             Section {
                 Toggle(tr("录入简录界面", "Include JianLu's own windows"), isOn: $appState.preferences.includeAppInterface)
                 Toggle(tr("录入麦克风", "Record microphone"), isOn: $appState.preferences.microphoneEnabled)
+                    .disabled(appState.isDeviceSelectionLocked)
                 Toggle(tr("麦克风降噪", "Noise reduction"), isOn: $appState.preferences.microphoneNoiseReductionEnabled)
-                    .disabled(!appState.preferences.microphoneEnabled)
+                    .disabled(!appState.preferences.microphoneEnabled || appState.isDeviceSelectionLocked)
             } header: {
                 SettingsSectionHeader(tr("画面与声音", "Picture & sound"), systemImage: "waveform")
             } footer: {
@@ -230,7 +231,7 @@ private struct CameraSettingsTab: View {
             }
 
             Section {
-                Toggle(tr("默认显示摄像头头像框", "Show camera bubble by default"), isOn: $appState.cameraEnabled)
+                Toggle(tr("录屏时同时录制人像", "Record camera alongside the screen"), isOn: $appState.cameraEnabled)
 
                 Picker(tr("头像形状", "Shape"), selection: $appState.preferences.cameraShape) {
                     ForEach(CameraFrameShape.allCases, id: \.self) { shape in
@@ -249,37 +250,7 @@ private struct CameraSettingsTab: View {
             }
 
             Section {
-                Picker(tr("背景", "Background"), selection: $appState.preferences.cameraBackgroundStyle) {
-                    ForEach(CameraBackgroundStyle.allCases, id: \.self) { style in
-                        Text(style.displayName).tag(style)
-                    }
-                }
-
-                if appState.preferences.cameraBackgroundStyle.usesCustomImage {
-                    SettingsRow(tr("图片", "Image")) {
-                        HStack(spacing: 8) {
-                            Text(appState.cameraBackgroundImageName ?? tr("尚未选择", "None chosen"))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Button(tr("选择…", "Choose…")) {
-                                appState.chooseCameraBackgroundImage()
-                            }
-                            if appState.cameraBackgroundImageName != nil {
-                                Button(tr("移除", "Remove")) {
-                                    appState.clearCameraBackgroundImage()
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Picker(tr("背景虚化", "Blur"), selection: $appState.preferences.cameraBackgroundBlur) {
-                    ForEach(CameraBackgroundBlur.allCases, id: \.self) { blur in
-                        Text(blur.displayName).tag(blur)
-                    }
-                }
-                .pickerStyle(.segmented)
+                CameraBackgroundControls()
             } header: {
                 SettingsSectionHeader(tr("背景", "Background"), systemImage: "photo")
             } footer: {
@@ -290,8 +261,8 @@ private struct CameraSettingsTab: View {
                             "Your picture is copied into JianLu's support folder, so exports keep working even if the original moves or is deleted."
                         )
                         : tr(
-                            "背景替换需要摄像头里能识别到人像；识别不到时会自动退回原始画面。",
-                            "Background replacement needs a detectable person; JianLu falls back to the raw camera feed when there is none."
+                            "背景替换需要摄像头里能识别到人像；识别不到时会自动退回原始画面。人物边缘贴着头发和肩膀的真实轮廓走，并带上一点新背景的光线和色调。",
+                            "Background replacement needs a detectable person; JianLu falls back to the raw camera feed when there is none. The edge follows the real outline of hair and shoulders and picks up a little of the new background's light and colour."
                         )
                 )
             }
@@ -305,6 +276,9 @@ private struct CameraSettingsTab: View {
                     Button(tr("自然", "Natural")) {
                         appState.preferences.cameraBeauty = .natural
                     }
+                    Button(tr("精致", "Refined")) {
+                        appState.preferences.cameraBeauty = .refined
+                    }
                     Button(tr("全部关闭", "Turn all off")) {
                         appState.preferences.cameraBeauty = .off
                     }
@@ -315,8 +289,8 @@ private struct CameraSettingsTab: View {
             } footer: {
                 SettingsFootnote(
                     tr(
-                        "磨皮柔化皮肤纹理，美白提亮肤色，瘦脸会收窄识别到的脸部两侧；录制中调整会实时生效，导出成片沿用同一套处理。",
-                        "Smoothing softens skin texture, whitening lifts skin tone, and face slimming narrows the sides of the detected face. Changes apply live and the export uses the same pipeline."
+                        "磨皮只作用在皮肤上，眼睛、眉毛和发丝保持清晰；美白以提亮肤色为主；瘦脸收窄识别到的下颌线。「自然」适合日常讲解，「精致」效果更明显。录制中调整会实时生效，导出成片沿用同一套处理。",
+                        "Smoothing only touches skin — eyes, brows and hair keep their edges; whitening mostly lifts skin tone; face slimming draws in the detected jawline. Natural suits everyday talks, Refined is clearly retouched. Changes apply live and the export uses the same pipeline."
                     )
                 )
             }
@@ -543,12 +517,12 @@ private struct SettingsSectionHeader: View {
     }
 }
 
-/// Device chooser shared by the camera and microphone panes.
+/// Device chooser shared by the camera and microphone panes and the camera studio.
 ///
 /// A remembered device that is currently unplugged still gets a row of its own, so the
 /// picker shows "disconnected" instead of silently sliding back to 跟随系统默认 and
 /// making the user think their choice was never saved.
-private struct MediaDevicePicker: View {
+struct MediaDevicePicker: View {
     let title: String
     let devices: [MediaDevice]
     @Binding var selection: String?
@@ -590,7 +564,7 @@ private struct SettingsRow<Content: View>: View {
     }
 }
 
-private struct SettingsSlider: View {
+struct SettingsSlider: View {
     let title: String
     @Binding var value: Double
     let range: ClosedRange<Double>

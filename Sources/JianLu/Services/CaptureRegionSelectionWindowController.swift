@@ -5,13 +5,17 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class CaptureRegionSelectionWindowController {
+    let microphoneMonitor = SelectionMicrophoneMonitor()
     private var panel: NSPanel?
     private var model: CaptureRegionSelectionModel?
 
     func show(
         initialRegion: RecordingRegion?,
+        on targetScreen: NSScreen? = nil,
         purpose: CaptureRegionSelectionPurpose = .recording,
         frozenScreen: CGImage? = nil,
+        microphoneEnabled: Bool = false,
+        microphoneDeviceID: String? = nil,
         onStart: @escaping (RecordingRegion) -> Void,
         onCancel: @escaping () -> Void,
         onFinish: ((CGImage) -> Void)? = nil,
@@ -20,7 +24,10 @@ final class CaptureRegionSelectionWindowController {
     ) {
         hide()
 
-        let screen = preferredScreen()
+        if purpose == .recording {
+            microphoneMonitor.start(enabled: microphoneEnabled, preferredID: microphoneDeviceID)
+        }
+        let screen = targetScreen ?? preferredScreen()
         let screenFrame = screen?.frame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
         let displayID = screen?.displayID ?? 0
         let model = CaptureRegionSelectionModel(
@@ -69,7 +76,7 @@ final class CaptureRegionSelectionWindowController {
         panel.onMouseMoved = { [weak model] point in
             model?.updateWindowHover(at: point)
         }
-        panel.contentView = NSHostingView(rootView: CaptureRegionSelectionView(model: model))
+        panel.contentView = NSHostingView(rootView: CaptureRegionSelectionView(model: model, microphoneMonitor: microphoneMonitor))
 
         self.model = model
         self.panel = panel
@@ -135,10 +142,10 @@ final class CaptureRegionSelectionWindowController {
         return url
     }
 
-    /// The point size of the display a region belongs to — needed to crop the frozen
-    /// full-screen still (points) down to the selection (pixels).
-    func pointSize(forDisplayID displayID: UInt32) -> CGSize? {
-        NSScreen.screens.first { $0.displayID == displayID }?.frame.size
+    func screen(matching region: RecordingRegion) -> NSScreen? {
+        NSScreen.screens.first {
+            $0.displayID == region.displayID && $0.frame.size == CGSize(width: region.width, height: region.height)
+        }
     }
 
     func preferredFullScreenRegion() -> RecordingRegion? {
@@ -153,6 +160,7 @@ final class CaptureRegionSelectionWindowController {
     }
 
     func hide() {
+        microphoneMonitor.stop()
         // Ordering out alone leaves the panel inside `NSApp.windows`, where AppKit is
         // free to put it back on screen the next time 简录 is activated — a full-screen
         // overlay from a finished screenshot reappearing out of nowhere. Close it for

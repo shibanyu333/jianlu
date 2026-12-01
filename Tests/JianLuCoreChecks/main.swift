@@ -21,13 +21,18 @@ struct JianLuCoreChecks {
     static func main() async {
         expect(CoreVersion.name == "JianLuCore", "core module exposes its name")
         runTimelineChecks()
+        runTimelineEditHistoryChecks()
         runProjectLibraryChecks()
         runRecordingFileStoreChecks()
         runPermissionGateChecks()
+        runCameraModeChecks()
+        runVoiceTrackChecks()
         runPreferenceChecks()
         runZoomLensGeometryChecks()
         runCameraFrameProcessorChecks()
         runBeautyPipelineChecks()
+        runMattePipelineChecks()
+        runRetouchPipelineChecks()
         runAnnotationImageRendererChecks()
         runScreenshotMarkupRendererChecks()
         runScreenshotMarkupEditingChecks()
@@ -39,8 +44,34 @@ struct JianLuCoreChecks {
             exit(1)
         }
 
+        do {
+            try await runCameraTakeChecks()
+        } catch {
+            fputs("Camera take check failed: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+
         print("JianLuCoreChecks passed")
     }
+}
+
+private func runTimelineEditHistoryChecks() {
+    let original = EditTimeline.fullLength(duration: 12)
+    var split = original
+    expect(split.split(at: 4), "prepare a split for undo")
+    var trimmed = split
+    expect(trimmed.deleteSegment(id: split.segments[0].id), "prepare a deletion for undo")
+    var history = TimelineEditHistory()
+    history.record(original)
+    history.record(split)
+    expect(history.undo(current: trimmed) == split, "undo restores the deleted clip and its ID")
+    expect(history.undo(current: split) == original, "a second undo rejoins the split")
+    expect(!history.canUndo && history.canRedo, "history reaches the initial state")
+    expect(history.redo(current: original) == split, "redo restores the split")
+    expect(history.redo(current: split) == trimmed, "redo removes the same clip")
+    _ = history.undo(current: trimmed)
+    history.record(split)
+    expect(!history.canRedo, "a new edit discards the abandoned redo branch")
 }
 
 private func runTimelineChecks() {
@@ -107,6 +138,13 @@ private func runTimelineChecks() {
     expect(project.microphoneRecordingURL?.lastPathComponent == "microphone.caf", "project stores independent microphone audio")
     expect(project.cameraRecordingOffset == 0.25, "project stores camera alignment offset")
     expect(project.microphoneRecordingOffset == 0.4, "project stores microphone alignment offset")
+    let lateMicrophone = RecordingProject(
+        screenRecordingURL: project.screenRecordingURL, cameraRecordingURL: nil,
+        microphoneRecordingOffset: -0.12, events: [], timeline: project.timeline
+    )
+    let lateData = try? JSONEncoder().encode(lateMicrophone)
+    let reopened = lateData.flatMap { try? JSONDecoder().decode(RecordingProject.self, from: $0) }
+    expect(reopened?.microphoneRecordingOffset == -0.12, "a microphone that starts late keeps its delay after reopen")
     expect(project.needsRenderedPreview, "projects with effects need a rendered preview")
 
     let rawProject = RecordingProject(
@@ -516,9 +554,20 @@ private func runPreferenceChecks() {
     expect(preferences.cameraBeauty.whitening == 0.6, "beauty whitening is stored on its own")
     expect(preferences.cameraBeauty.faceSlimming == 0.3, "face slimming is stored on its own")
     expect(preferences.cameraBeauty.isEnabled, "any non-zero beauty control enables processing")
-    expect(preferences.cameraBeauty.needsFaceDetection, "face slimming is what needs the face detection pass")
+    expect(preferences.cameraBeauty.needsFaceDetection, "face slimming needs the face detection pass")
     expect(!CameraBeautySettings.off.isEnabled, "all-zero beauty skips processing entirely")
-    expect(!CameraBeautySettings.natural.needsFaceDetection, "the natural preset does not pay for face detection")
+    expect(!CameraBeautySettings.off.needsFaceDetection, "all-zero beauty never pays for face detection")
+    // The skin mask is weighted toward the face so walls and wooden shelves that share
+    // skin's chroma are left alone — that needs the face box even without slimming.
+    expect(
+        CameraBeautySettings(smoothing: 0.4, whitening: 0, faceSlimming: 0).needsFaceDetection,
+        "smoothing alone uses the face box for its skin prior"
+    )
+    expect(
+        CameraBeautySettings.refined.smoothing > CameraBeautySettings.natural.smoothing
+            && CameraBeautySettings.refined.faceSlimming > CameraBeautySettings.natural.faceSlimming,
+        "the 精致 preset retouches harder than 自然"
+    )
     expect(CameraBeautySettings(legacyLevel: 0.4).smoothing == 0.4, "the old single beauty slider migrates to smoothing")
     expect(CameraBeautySettings(legacyLevel: 0.4).faceSlimming == 0, "migrated settings never switch on face slimming by surprise")
     expect(CameraBackgroundStyle.allCases.contains(.custom), "a custom image background is available")
@@ -617,7 +666,10 @@ private func runPreferenceChecks() {
     expect(legacyPreferences?.captureShortcutPreset == .jianLuDefault, "legacy preferences get the default capture shortcut preset")
     expect(legacyPreferences?.screenshotAutoCopyOnFinish == true, "legacy preferences auto-copy screenshots by default")
     expect(legacyPreferences?.screenshotFreezesScreen == true, "legacy preferences get the frozen-screen screenshot default")
-    expect(legacyPreferences?.cameraEnabled == true, "legacy preferences keep camera enabled by default")
+    expect(!RecordingPreferences.defaults.cameraEnabled, "new screen recordings start without a camera")
+    expect(legacyPreferences?.cameraEnabled == false, "missing camera settings leave the camera off")
+    let enabledCamera = try? JSONDecoder().decode(RecordingPreferences.self, from: Data(#"{"cameraEnabled":true}"#.utf8))
+    expect(enabledCamera?.cameraEnabled == true, "an explicitly enabled camera stays enabled")
     expect(legacyPreferences?.cameraFrame == .defaultCameraFrame, "legacy preferences get the default camera frame")
     expect(legacyPreferences?.cameraShape == .circle, "legacy preferences get the default camera shape")
     expect(legacyPreferences?.cameraBeauty.smoothing == 0.3, "a legacy beauty level becomes the smoothing amount")
@@ -1140,6 +1192,26 @@ private func runCameraFrameProcessorChecks() {
         + abs(Int(realisticCenter.b) - Int(realisticCorner.b))
     expect(maximumPhotoChannel > 15, "real photo camera backgrounds are loaded from resources")
     expect(photoVariation > 4, "real photo camera backgrounds keep visible spatial detail")
+
+    // The blurred room used to fade to black along the frame border: the blur pulled
+    // transparent pixels in from outside the frame.
+    fill(pixelBuffer, width: width, height: height, color: (r: 128, g: 128, b: 128))
+    let strongBlurPreferences = RecordingPreferences(
+        includeAppInterface: false,
+        cameraBackgroundStyle: .original,
+        cameraBackgroundBlur: .strong,
+        cameraBeauty: .off
+    )
+    guard let blurredRoom = processor.makePreviewImage(from: pixelBuffer, preferences: strongBlurPreferences) else {
+        expect(false, "camera frame processor renders the blurred room")
+        return
+    }
+    let blurredCorner = pixelColor(in: blurredRoom, x: 0, y: 0)
+    let blurredMiddle = pixelColor(in: blurredRoom, x: width / 2, y: height / 2)
+    expect(
+        abs(Int(blurredCorner.g) - Int(blurredMiddle.g)) <= 3,
+        "background blur keeps the frame corners as bright as the middle (corner \(blurredCorner.g), middle \(blurredMiddle.g))"
+    )
 }
 
 private func runVideoCompositorChecks() async throws {
@@ -1296,6 +1368,344 @@ private func runVideoCompositorChecks() async throws {
         anchoredZoomFocus.g > 170 && anchoredZoomFocus.r < 90 && anchoredZoomFocus.b < 90,
         "custom compositor keeps the zoom focus pinned under the original cursor point"
     )
+}
+
+/// Camera-only takes need the camera, not Screen Recording; projects remember they were
+/// camera takes; and a take with its sound inside the movie plays straight from the
+/// file, while one with a separate voice track gets a rendered preview that carries it.
+private func runCameraModeChecks() {
+    let cameraOnly = RecordingPermissionState(screenRecordingGranted: false, cameraGranted: true, microphoneGranted: true)
+    expect(
+        RecordingPermissionGate.cameraRecordingDecision(for: cameraOnly, microphoneEnabled: true) == .allowed,
+        "a camera take does not need Screen Recording"
+    )
+    let noCamera = RecordingPermissionState(screenRecordingGranted: true, cameraGranted: false, microphoneGranted: true)
+    expect(
+        RecordingPermissionGate.cameraRecordingDecision(for: noCamera, microphoneEnabled: true) == .needsCameraPermission,
+        "a camera take cannot start without the camera"
+    )
+    let noMicrophone = RecordingPermissionState(screenRecordingGranted: false, cameraGranted: true, microphoneGranted: false)
+    expect(
+        RecordingPermissionGate.cameraRecordingDecision(for: noMicrophone, microphoneEnabled: true) == .recordsWithoutMicrophone,
+        "a denied microphone turns a camera take into picture only instead of blocking it"
+    )
+    expect(
+        RecordingPermissionGate.cameraRecordingDecision(for: noMicrophone, microphoneEnabled: false) == .allowed,
+        "a switched-off microphone needs no permission"
+    )
+
+    // The background is one 关闭 / 虚化 / 替换 decision, stored through style + blur.
+    var background = RecordingPreferences.defaults
+    expect(background.cameraBackgroundMode == .blur, "the default light blur reads as 虚化, not as off")
+    background.setCameraBackgroundMode(.off)
+    expect(
+        background.cameraBackgroundStyle == .original && background.cameraBackgroundBlur == .off,
+        "background off is the real background with no blur at all"
+    )
+    expect(background.cameraBackgroundMode == .off, "background off reads back as off")
+    background.setCameraBackgroundMode(.blur)
+    expect(
+        background.cameraBackgroundStyle == .original && background.cameraBackgroundBlur == .medium,
+        "turning blur on from off starts at a visible amount"
+    )
+    background.setCameraBackgroundMode(.replace, replacement: .bookshelf)
+    expect(
+        background.cameraBackgroundStyle == .bookshelf && background.cameraBackgroundMode == .replace,
+        "replace returns to the scene picked last time"
+    )
+    background.setCameraBackgroundMode(.replace, replacement: .original)
+    expect(background.cameraBackgroundStyle == .office, "replace never stores the original as its replacement")
+    background.setCameraBackgroundMode(.off)
+    expect(background.cameraBackgroundMode == .off, "a replaced background can be switched off in one step")
+    expect(!CameraBackgroundStyle.replacements.contains(.original), "the replace menu does not offer the original background")
+
+    let take = RecordingProject(
+        screenRecordingURL: URL(fileURLWithPath: "/tmp/camera-take.mov"),
+        cameraRecordingURL: nil,
+        events: [],
+        timeline: .fullLength(duration: 4),
+        captureMode: .camera
+    )
+    expect(!take.needsRenderedPreview, "a camera take with its sound inside the movie plays straight from the file")
+    var takeWithVoiceTrack = take
+    takeWithVoiceTrack.microphoneRecordingURL = URL(fileURLWithPath: "/tmp/voice.caf")
+    expect(takeWithVoiceTrack.needsRenderedPreview, "a camera take with a separate noise-reduced voice track renders a preview that carries the sound")
+
+    do {
+        let encoded = try JSONEncoder().encode(take)
+        let decoded = try JSONDecoder().decode(RecordingProject.self, from: encoded)
+        expect(decoded.captureMode == .camera, "camera projects remember they were camera takes")
+        guard var fields = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+            expect(false, "a camera project encodes to a JSON object")
+            return
+        }
+        fields.removeValue(forKey: "captureMode")
+        let legacy = try JSONDecoder().decode(RecordingProject.self, from: JSONSerialization.data(withJSONObject: fields))
+        expect(legacy.captureMode == .screen, "projects saved before camera mode existed open as screen recordings")
+    } catch {
+        expect(false, "camera projects round-trip through the saved library: \(error)")
+    }
+}
+
+/// The camera take writer and export: sound from the camera session lands in the camera
+/// movie in step with the picture, the first frame's capture time is reported for lining
+/// up a separate voice track, and exporting a camera take keeps the camera's own frame.
+private func runCameraTakeChecks() async throws {
+    let directory = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("jianlu-camera-take-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+
+    let takeURL = directory.appendingPathComponent("camera-take.mov")
+    let preferences = RecordingPreferences(
+        includeAppInterface: false,
+        cameraBackgroundStyle: .original,
+        cameraBackgroundBlur: .off,
+        cameraBeauty: .off
+    )
+    let writer = try CameraMovieWriter(outputURL: takeURL, preferences: preferences, recordsAudio: true)
+    let firstFrameTime = 100.0
+    // A capture session interleaves frames and sound by timestamp. The microphone starts
+    // 0.1 s before the first frame, as it does when the studio was already listening.
+    var feed: [(time: Double, isFrame: Bool)] = (0..<12).map { (firstFrameTime + Double($0) / 30, true) }
+    var soundTime = firstFrameTime - 0.1
+    while soundTime < firstFrameTime + 0.4 {
+        feed.append((soundTime, false))
+        soundTime += 1024.0 / 48_000
+    }
+    feed.sort { $0.time < $1.time }
+    for item in feed {
+        if item.isFrame {
+            writer.append(try makeCameraFrameSampleBuffer(width: 64, height: 48, time: item.time))
+        } else {
+            writer.appendAudio(try makeToneSampleBuffer(frameCount: 1024, time: item.time))
+        }
+        // The writer is set up for real time; pace the feed instead of flooding it.
+        try await Task.sleep(nanoseconds: 3_000_000)
+    }
+    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        writer.finish { continuation.resume(with: $0) }
+    }
+
+    expectClose(writer.firstFrameHostTime ?? 0, firstFrameTime, "the writer reports when its first frame was captured")
+    let statistics = writer.statistics
+    print("camera take writer: \(statistics.framesWritten) of \(statistics.framesOffered) frames written, \(String(format: "%.1f", statistics.averageProcessingMilliseconds)) ms each")
+    expect(
+        statistics.framesOffered == 12 && statistics.framesWritten >= 10,
+        "the writer accounts for every frame it was handed (\(statistics.framesWritten) of \(statistics.framesOffered) written)"
+    )
+    let takeAsset = AVURLAsset(url: takeURL)
+    let frameTracks = try await takeAsset.loadTracks(withMediaType: .video)
+    let soundTracks = try await takeAsset.loadTracks(withMediaType: .audio)
+    expect(frameTracks.count == 1, "the camera take has one picture track")
+    expect(soundTracks.count == 1, "the camera take's sound is written into the camera movie itself")
+    if let frames = frameTracks.first, let sound = soundTracks.first {
+        let frameRange = try await frames.load(.timeRange)
+        let soundRange = try await sound.load(.timeRange)
+        let startGap = abs(CMTimeGetSeconds(soundRange.start) - CMTimeGetSeconds(frameRange.start))
+        let soundDuration = CMTimeGetSeconds(soundRange.duration)
+        print("camera take: sound starts \(Int((startGap * 1000).rounded())) ms from the first frame, \(String(format: "%.2f", soundDuration)) s of sound")
+        expect(startGap < 0.03, "sound captured before the first frame is dropped, so sound and picture start together (gap \(startGap) s)")
+        expect(soundDuration > 0.3, "the take keeps the sound recorded alongside its frames (\(soundDuration) s)")
+    }
+
+    // Exporting a camera take: the camera movie is the whole picture, at its own size.
+    let cameraURL = directory.appendingPathComponent("camera-only.mov")
+    try makeSolidColorMovie(url: cameraURL, size: CGSize(width: 160, height: 90), color: (r: 210, g: 60, b: 40))
+    let project = RecordingProject(
+        screenRecordingURL: cameraURL,
+        cameraRecordingURL: nil,
+        sourceDuration: 0.2,
+        events: [],
+        timeline: .fullLength(duration: 0.2),
+        captureMode: .camera
+    )
+    let exportURL = directory.appendingPathComponent("camera-only-export.mov")
+    try await exportProjectMovie(project, outputURL: exportURL)
+    guard let exportedTrack = try await AVURLAsset(url: exportURL).loadTracks(withMediaType: .video).first else {
+        throw CheckError("camera take export has no picture")
+    }
+    let exportedSize = try await exportedTrack.load(.naturalSize)
+    expect(
+        Int(exportedSize.width) == 160 && Int(exportedSize.height) == 90,
+        "a camera take exports at the camera's own frame size (got \(exportedSize))"
+    )
+    let exportedFrame = try await firstFrameImage(from: exportURL)
+    let center = pixelColor(in: exportedFrame, x: 80, y: 45)
+    expect(
+        center.r > 170 && center.g < 100 && center.b < 100,
+        "a camera take exports the camera picture itself, with nothing composited around it"
+    )
+}
+
+/// The voice-processing microphone copies its one processed voice into every hardware
+/// channel (7 on a MacBook Air); written as-is that became a 6.1-channel AAC track in
+/// exports. The voice track is written mono instead, sample for sample.
+private func runVoiceTrackChecks() {
+    let frameCount: AVAudioFrameCount = 480
+    // Above two channels AVAudioFormat needs an explicit layout, exactly as the
+    // voice-processing input node reports one.
+    guard let sevenChannelLayout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | 7) else {
+        expect(false, "the voice track check builds a seven-channel layout")
+        return
+    }
+    let sevenChannels = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, interleaved: false, channelLayout: sevenChannelLayout)
+    guard let source = AVAudioPCMBuffer(pcmFormat: sevenChannels, frameCapacity: frameCount),
+          let sourceChannels = source.floatChannelData,
+          let mono = VoiceTrackFormat.monoFormat(for: sevenChannels) else {
+        expect(false, "the voice track check builds a seven-channel buffer")
+        return
+    }
+    source.frameLength = frameCount
+    for frame in 0..<Int(frameCount) {
+        let sample = Float(sin(2 * Double.pi * 440 * Double(frame) / 48_000)) * 0.5
+        for channel in 0..<7 {
+            sourceChannels[channel][frame] = sample
+        }
+    }
+    guard let converted = VoiceTrackFormat.monoBuffer(from: source, format: mono),
+          let convertedChannels = converted.floatChannelData else {
+        expect(false, "a seven-channel voice buffer converts to mono")
+        return
+    }
+    expect(mono.channelCount == 1 && mono.sampleRate == 48_000, "the voice track is mono at the microphone's own rate")
+    expect(converted.frameLength == frameCount, "mono conversion keeps every frame")
+    expect(
+        (0..<Int(frameCount)).allSatisfy { convertedChannels[0][$0] == sourceChannels[0][$0] },
+        "mono conversion keeps the processed voice sample for sample"
+    )
+
+    // Interleaved input keeps the first channel of every frame.
+    guard let stereo = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 2, interleaved: true),
+          let interleaved = AVAudioPCMBuffer(pcmFormat: stereo, frameCapacity: 4),
+          let interleavedData = interleaved.floatChannelData,
+          let stereoMono = VoiceTrackFormat.monoFormat(for: stereo) else {
+        expect(false, "the voice track check builds an interleaved buffer")
+        return
+    }
+    interleaved.frameLength = 4
+    for frame in 0..<4 {
+        interleavedData[0][frame * 2] = Float(frame)
+        interleavedData[0][frame * 2 + 1] = -1
+    }
+    guard let fromInterleaved = VoiceTrackFormat.monoBuffer(from: interleaved, format: stereoMono),
+          let fromInterleavedData = fromInterleaved.floatChannelData else {
+        expect(false, "an interleaved voice buffer converts to mono")
+        return
+    }
+    expect(
+        (0..<4).allSatisfy { fromInterleavedData[0][$0] == Float($0) },
+        "interleaved input keeps the first channel of every frame"
+    )
+}
+
+private func makeCameraFrameSampleBuffer(width: Int, height: Int, time: Double) throws -> CMSampleBuffer {
+    var pixelBuffer: CVPixelBuffer?
+    let attributes: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+    guard CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer) == kCVReturnSuccess,
+          let pixelBuffer else {
+        throw CheckError("cannot create a camera frame")
+    }
+    fill(pixelBuffer, width: width, height: height, color: (r: 190, g: 140, b: 120))
+
+    var format: CMVideoFormatDescription?
+    CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: pixelBuffer, formatDescriptionOut: &format)
+    guard let format else {
+        throw CheckError("cannot describe a camera frame")
+    }
+    var timing = CMSampleTimingInfo(
+        duration: CMTime(value: 1, timescale: 30),
+        presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 48_000),
+        decodeTimeStamp: .invalid
+    )
+    var sampleBuffer: CMSampleBuffer?
+    CMSampleBufferCreateReadyWithImageBuffer(
+        allocator: nil,
+        imageBuffer: pixelBuffer,
+        formatDescription: format,
+        sampleTiming: &timing,
+        sampleBufferOut: &sampleBuffer
+    )
+    guard let sampleBuffer else {
+        throw CheckError("cannot wrap a camera frame")
+    }
+    return sampleBuffer
+}
+
+/// A 440 Hz tone in the exact format `CameraMovieWriter.microphoneSampleSettings` asks
+/// the capture session for.
+private func makeToneSampleBuffer(frameCount: Int, time: Double) throws -> CMSampleBuffer {
+    var description = AudioStreamBasicDescription(
+        mSampleRate: 48_000,
+        mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        mBytesPerPacket: 2,
+        mFramesPerPacket: 1,
+        mBytesPerFrame: 2,
+        mChannelsPerFrame: 1,
+        mBitsPerChannel: 16,
+        mReserved: 0
+    )
+    var format: CMAudioFormatDescription?
+    CMAudioFormatDescriptionCreate(
+        allocator: nil,
+        asbd: &description,
+        layoutSize: 0,
+        layout: nil,
+        magicCookieSize: 0,
+        magicCookie: nil,
+        extensions: nil,
+        formatDescriptionOut: &format
+    )
+    guard let format else {
+        throw CheckError("cannot describe microphone sound")
+    }
+
+    let samples: [Int16] = (0..<frameCount).map { index in
+        Int16(8_000 * sin(2 * Double.pi * 440 * (time + Double(index) / 48_000)))
+    }
+    let byteCount = frameCount * MemoryLayout<Int16>.size
+    var block: CMBlockBuffer?
+    CMBlockBufferCreateWithMemoryBlock(
+        allocator: nil,
+        memoryBlock: nil,
+        blockLength: byteCount,
+        blockAllocator: nil,
+        customBlockSource: nil,
+        offsetToData: 0,
+        dataLength: byteCount,
+        flags: kCMBlockBufferAssureMemoryNowFlag,
+        blockBufferOut: &block
+    )
+    guard let block else {
+        throw CheckError("cannot allocate microphone sound")
+    }
+    let copyStatus = samples.withUnsafeBytes { bytes in
+        CMBlockBufferReplaceDataBytes(
+            with: bytes.baseAddress!,
+            blockBuffer: block,
+            offsetIntoDestination: 0,
+            dataLength: byteCount
+        )
+    }
+    guard copyStatus == kCMBlockBufferNoErr else {
+        throw CheckError("cannot fill microphone sound")
+    }
+
+    var sampleBuffer: CMSampleBuffer?
+    CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+        allocator: nil,
+        dataBuffer: block,
+        formatDescription: format,
+        sampleCount: frameCount,
+        presentationTimeStamp: CMTime(seconds: time, preferredTimescale: 48_000),
+        packetDescriptions: nil,
+        sampleBufferOut: &sampleBuffer
+    )
+    guard let sampleBuffer else {
+        throw CheckError("cannot wrap microphone sound")
+    }
+    return sampleBuffer
 }
 
 private func exportProjectMovie(_ project: RecordingProject, outputURL: URL) async throws {
@@ -1700,17 +2110,21 @@ private func runPermissionGateChecks() {
 /// Each retouch control has to actually change the picture on its own, and doing
 /// nothing has to stay a true no-op (so "all off" really is the cheap path).
 private func runBeautyPipelineChecks() {
-    let width = 160
-    let height = 120
+    let width = 640
+    let height = 360
     var buffer: CVPixelBuffer?
     CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
     guard let pixelBuffer = buffer else {
         expect(false, "beauty check allocates a pixel buffer")
         return
     }
-    // Mid grey with a bright block, so smoothing has an edge to work against.
+    // Mid grey with a patch of textured skin. This used to be a bright block, sampled
+    // on its edge on the premise that smoothing *has* to change a hard edge — true of
+    // the old whole-frame blur, and exactly what edge-preserving skin smoothing must
+    // not do. The measurable promise now is: skin texture flattens (and edges stay put,
+    // which `runRetouchPipelineChecks` measures).
     fill(pixelBuffer, width: width, height: height, color: (r: 120, g: 110, b: 105))
-    fillBlock(pixelBuffer, x: 55, y: 35, width: 50, height: 50, color: (r: 240, g: 235, b: 230))
+    fillChecker(pixelBuffer, x: 80, y: 60, width: 320, height: 240, base: (r: 215, g: 170, b: 145), amplitude: 14)
 
     let processor = CameraFrameProcessor()
     func preferences(_ beauty: CameraBeautySettings) -> RecordingPreferences {
@@ -1721,47 +2135,634 @@ private func runBeautyPipelineChecks() {
             cameraBeauty: beauty
         )
     }
-    func sample(_ beauty: CameraBeautySettings, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8)? {
-        guard let image = processor.makePreviewImage(from: pixelBuffer, preferences: preferences(beauty)) else { return nil }
-        return pixelColor(in: image, x: x, y: y)
+    func frame(_ beauty: CameraBeautySettings) -> Bitmap? {
+        processor.makePreviewImage(from: pixelBuffer, preferences: preferences(beauty)).flatMap(bitmap(of:))
     }
 
-    // Sample right on the bright block's edge, where a surface blur has to change the
-    // value; the middle of a flat block would look identical either way.
-    guard let untouched = sample(.off, x: 54, y: 60),
-          let smoothed = sample(CameraBeautySettings(smoothing: 1, whitening: 0, faceSlimming: 0), x: 54, y: 60),
-          let flatUntouched = sample(.off, x: 20, y: 20),
-          let whitened = sample(CameraBeautySettings(smoothing: 0, whitening: 1, faceSlimming: 0), x: 20, y: 20) else {
+    guard let untouched = frame(.off),
+          let smoothed = frame(CameraBeautySettings(smoothing: 1, whitening: 0, faceSlimming: 0)),
+          let whitened = frame(CameraBeautySettings(smoothing: 0, whitening: 1, faceSlimming: 0)) else {
         expect(false, "beauty check renders preview frames")
         return
     }
 
-    // Sampled on the bright block's edge, where blurring changes the value.
-    let smoothingDelta = abs(Int(smoothed.r) - Int(untouched.r))
-        + abs(Int(smoothed.g) - Int(untouched.g))
-        + abs(Int(smoothed.b) - Int(untouched.b))
-    expect(smoothingDelta > 6, "smoothing visibly softens the frame (delta \(smoothingDelta))")
-    expect(Int(whitened.r) > Int(flatUntouched.r) + 5, "whitening brightens the frame")
-    expect(Int(whitened.g) > Int(flatUntouched.g) + 5, "whitening brightens every channel")
+    // A block of the patch's interior, in Core Image coordinates (y up).
+    let patchX = 140..<340
+    let patchY = 120..<240
+    let untouchedRMS = lumaDeviation(untouched, x: patchX, y: patchY)
+    let smoothedRMS = lumaDeviation(smoothed, x: patchX, y: patchY)
+    print("  processor 磨皮 at full strength: skin texture RMS \(formatted(untouchedRMS)) → \(formatted(smoothedRMS)) levels")
+    expect(smoothedRMS < untouchedRMS * 0.6, "smoothing flattens skin texture through the processor (\(formatted(untouchedRMS)) → \(formatted(smoothedRMS)))")
+
+    // The flat grey surround sits outside the skin band, so only the global share of
+    // whitening reaches it — it still has to brighten.
+    let flatBefore = untouched.pixel(40, 40)
+    let flatAfter = whitened.pixel(40, 40)
+    expect(flatAfter.r > flatBefore.r + 5, "whitening brightens the frame")
+    expect(flatAfter.g > flatBefore.g + 5, "whitening brightens every channel")
 
     // Face slimming runs its own detection + warp path; exercise it repeatedly so the
     // detection throttle is executed too, not just the first frame.
     let slimming = CameraBeautySettings(smoothing: 0, whitening: 0, faceSlimming: 1)
     for _ in 0..<12 {
-        guard sample(slimming, x: 20, y: 20) != nil else {
+        guard frame(slimming) != nil else {
             expect(false, "face slimming renders a frame even when no face is detected")
             return
         }
     }
 
-    guard let noBeauty = sample(.off, x: 20, y: 20) else {
+    guard let noBeauty = frame(.off) else {
         expect(false, "beauty check renders the untouched frame")
         return
     }
+    let noBeautyPixel = noBeauty.pixel(40, 40)
     expect(
-        abs(Int(noBeauty.r) - 120) <= 2 && abs(Int(noBeauty.g) - 110) <= 2,
+        abs(noBeautyPixel.r - 120) <= 2 && abs(noBeautyPixel.g - 110) <= 2,
         "with every control at zero the frame comes through untouched"
     )
+}
+
+// MARK: - Measured matte and retouch quality
+
+/// The matte, measured against the approach it replaced on synthetic frames with known
+/// geometry (Vision will not find a person in a test pattern, so the masks are drawn).
+/// Each number is printed, so a regression shows up as a number, not an adjective.
+private func runMattePipelineChecks() {
+    let context = CIContext(options: [.cacheIntermediates: false])
+
+    // A presenter on the left meeting the room on the right along a sharp vertical
+    // edge that does not sit on the coarse mask's grid.
+    let width = 640
+    let height = 360
+    let trueEdge = 333.3
+    let presenter = (r: 200.0, g: 160.0, b: 140.0)
+    let room = (r: 70.0, g: 90.0, b: 110.0)
+    let guide = syntheticImage(width: width, height: height) { x, _ in
+        mixed(presenter, room, coverage: min(max(trueEdge - Double(x), 0), 1))
+    }
+    // Vision's mask: an eighth of the resolution, a soft 1.5-mask-pixel ramp.
+    func coarseMask(edge: Double) -> CIImage {
+        syntheticMask(width: width / 8, height: height / 8) { x, _ in
+            min(max((edge / 8 - (Double(x) + 0.5)) / 1.5 + 0.5, 0), 1)
+        }
+    }
+    let row = height / 2
+    // Only the neighbourhood of the edge: the stretched mask also fades along the frame
+    // border, which would otherwise register as a second "edge".
+    let window = (Int(trueEdge) - 60)..<(Int(trueEdge) + 60)
+    let edgeInWindow = trueEdge - Double(window.lowerBound)
+    func profile(_ mask: CIImage) -> [Double]? {
+        guard let bitmap = snapshot(mask, context: context, linear: true) else { return nil }
+        return window.map { bitmap.value($0, row) }
+    }
+
+    let lowRes = coarseMask(edge: trueEdge)
+    let legacy = legacyUpsampledMask(lowRes, extent: guide.extent)
+    let refined = CameraMatte.refinedMask(lowRes, guide: guide)
+    guard let legacyProfile = profile(legacy),
+          let refinedProfile = profile(refined),
+          let legacyEdge = edgeTransition(legacyProfile, trueEdge: edgeInWindow),
+          let refinedEdge = edgeTransition(refinedProfile, trueEdge: edgeInWindow) else {
+        expect(false, "matte check measures both edges")
+        return
+    }
+    print("  matte edge 10–90% width: legacy \(formatted(legacyEdge.width)) px → refined \(formatted(refinedEdge.width)) px (refined centre \(formatted(refinedEdge.offset)) px from the true edge)")
+    expect(refinedEdge.width <= 3.5, "the refined matte edge is at most 3.5px wide (\(formatted(refinedEdge.width)))")
+    expect(refinedEdge.width < legacyEdge.width / 2.5, "the refined matte edge is far tighter than the stretched mask")
+    expect(abs(refinedEdge.offset) <= 2, "the refined matte edge lands on the frame's real edge (\(formatted(refinedEdge.offset)) px off)")
+
+    // Shoulders touching the bottom of the frame: the stretched mask faded out there.
+    guard let legacyBitmap = snapshot(legacy, context: context, linear: true),
+          let refinedBitmap = snapshot(refined, context: context, linear: true) else {
+        expect(false, "matte check snapshots the masks")
+        return
+    }
+    let legacyBorder = legacyBitmap.value(100, 0)
+    let refinedBorder = refinedBitmap.value(100, 0)
+    print("  matte coverage on the frame's bottom row inside the person: legacy \(formatted(legacyBorder)) → refined \(formatted(refinedBorder))")
+    expect(refinedBorder > 0.97, "the matte stays opaque where the person meets the frame border (\(formatted(refinedBorder)))")
+
+    // Flicker: Vision's edge jumps by ±0.6 mask pixels frame to frame. Track how far
+    // the matte's 50% point moves.
+    var legacyPositions: [Double] = []
+    var refinedPositions: [Double] = []
+    var history: CIImage?
+    for frame in 0..<16 {
+        let jitter = (frame % 2 == 0 ? 1.0 : -1.0) * 4.8
+        let noisy = coarseMask(edge: trueEdge + jitter)
+        let smoothed = CameraMatte.temporallySmoothed(noisy, previous: history, previousWeight: 0.3)
+        history = smoothed
+        guard let legacyFrame = profile(legacyUpsampledMask(noisy, extent: guide.extent)).flatMap({ crossing(0.5, in: $0) }),
+              let refinedFrame = profile(CameraMatte.refinedMask(smoothed, guide: guide)).flatMap({ crossing(0.5, in: $0) }) else {
+            expect(false, "matte flicker check finds the edge in every frame")
+            return
+        }
+        if frame >= 4 {
+            legacyPositions.append(legacyFrame)
+            refinedPositions.append(refinedFrame)
+        }
+    }
+    let legacyJitter = standardDeviation(legacyPositions)
+    let refinedJitter = standardDeviation(refinedPositions)
+    print("  matte edge jitter under ±4.8px mask noise (std of the 50% point): legacy \(formatted(legacyJitter)) px → refined \(formatted(refinedJitter)) px")
+    expect(refinedJitter < legacyJitter * 0.35, "the refined matte edge holds still while Vision's mask jitters")
+
+    // Blur mode: a bright face in a darker room.
+    let haloWidth = 480
+    let haloHeight = 270
+    let faceCenter = (x: 240.0, y: 135.0)
+    let faceRadius = 80.0
+    let bright = (r: 240.0, g: 230.0, b: 220.0)
+    let darkRoom = (r: 90.0, g: 95.0, b: 100.0)
+    func discCoverage(_ x: Int, _ y: Int) -> Double {
+        let distance = hypot(Double(x) + 0.5 - faceCenter.x, Double(y) + 0.5 - faceCenter.y)
+        return min(max(faceRadius - distance + 0.5, 0), 1)
+    }
+    let portrait = syntheticImage(width: haloWidth, height: haloHeight) { x, y in
+        mixed(bright, darkRoom, coverage: discCoverage(x, y))
+    }
+    let portraitMask = syntheticMask(width: haloWidth, height: haloHeight) { x, y in discCoverage(x, y) }
+    let blurRadius = 12.0
+    let legacyRoom = portrait.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blurRadius]).cropped(to: portrait.extent)
+    let legacyBlurred = portrait.applyingFilter(
+        "CIBlendWithMask",
+        parameters: [kCIInputBackgroundImageKey: legacyRoom, kCIInputMaskImageKey: portraitMask]
+    )
+    let haloFree = CameraMatte.composite(
+        person: portrait,
+        background: CameraMatte.haloFreeBlur(portrait, personMask: portraitMask, radius: blurRadius),
+        mask: portraitMask
+    )
+    guard let legacyHaloBitmap = snapshot(legacyBlurred, context: context),
+          let haloFreeBitmap = snapshot(haloFree, context: context) else {
+        expect(false, "blur check renders both versions")
+        return
+    }
+    let nearX = Int(faceCenter.x + faceRadius + 8)
+    let farX = 420
+    let midY = Int(faceCenter.y)
+    let legacyHalo = legacyHaloBitmap.luma(nearX, midY) - legacyHaloBitmap.luma(farX, midY)
+    let newHalo = haloFreeBitmap.luma(nearX, midY) - haloFreeBitmap.luma(farX, midY)
+    print("  blur-mode halo 8px outside a bright face: legacy +\(formatted(legacyHalo)) levels → \(formatted(newHalo)) levels")
+    expect(legacyHalo > 8, "sanity: the old whole-frame blur really smeared the face into the room")
+    expect(abs(newHalo) <= 3, "the blurred room carries no halo of the presenter (\(formatted(newHalo)) levels)")
+
+    let legacyCorner = legacyHaloBitmap.luma(1, 1) - legacyHaloBitmap.luma(farX, midY)
+    let newCorner = haloFreeBitmap.luma(1, 1) - haloFreeBitmap.luma(farX, midY)
+    print("  blurred room at the frame corner vs mid-frame: legacy \(formatted(legacyCorner)) levels → \(formatted(newCorner)) levels")
+    expect(abs(newCorner) <= 3, "the blurred room does not darken toward the frame corners (\(formatted(newCorner)) levels)")
+
+    // Backlight fringe: the presenter's outer 2px carry the old window's glow, inside
+    // an exact matte (at this 270p size, roughly the 8px glow a 1080p webcam shows
+    // against a bright window). Put them in front of a dark new background.
+    let skinTone = (r: 200.0, g: 160.0, b: 140.0)
+    let glare = (r: 255.0, g: 255.0, b: 250.0)
+    let backlit = syntheticImage(width: haloWidth, height: haloHeight) { x, y in
+        let depth = faceRadius - hypot(Double(x) + 0.5 - faceCenter.x, Double(y) + 0.5 - faceCenter.y)
+        let glow = depth >= 0 && depth < 2 ? 0.7 : 0
+        let edgeColour = (
+            r: glare.r * glow + skinTone.r * (1 - glow),
+            g: glare.g * glow + skinTone.g * (1 - glow),
+            b: glare.b * glow + skinTone.b * (1 - glow)
+        )
+        return mixed(edgeColour, (r: 250, g: 250, b: 245), coverage: min(max(depth + 0.5, 0), 1))
+    }
+    let newRoom = syntheticImage(width: haloWidth, height: haloHeight) { _, _ in (30, 35, 40) }
+    guard let fringeKept = snapshot(CameraMatte.composite(person: backlit, background: newRoom, mask: portraitMask), context: context),
+          let fringeCleaned = snapshot(
+              CameraMatte.composite(person: backlit, background: newRoom, mask: portraitMask, defringe: true),
+              context: context
+          ) else {
+        expect(false, "fringe check renders both versions")
+        return
+    }
+    let rimX = Int(faceCenter.x + faceRadius - 2)
+    let insideX = Int(faceCenter.x + faceRadius - 24)
+    let keptExcess = fringeKept.luma(rimX, midY) - fringeKept.luma(insideX, midY)
+    let cleanedExcess = fringeCleaned.luma(rimX, midY) - fringeCleaned.luma(insideX, midY)
+    print("  backlight glow on the presenter's rim over a new background: kept +\(formatted(keptExcess)) levels → decontaminated +\(formatted(cleanedExcess)) levels")
+    expect(keptExcess > 25, "sanity: the synthetic rim really carries the old window's glow")
+    expect(cleanedExcess < keptExcess * 0.35, "decontamination takes the old room's glow off the presenter's rim (+\(formatted(cleanedExcess)))")
+}
+
+/// 美颜, measured on synthetic frames with a known face box, against the old code.
+private func runRetouchPipelineChecks() {
+    let context = CIContext(options: [.cacheIntermediates: false])
+
+    // 磨皮: textured skin (±14 levels in 2px cells) meeting dark hair at a hard edge.
+    let width = 480
+    let height = 270
+    let hairEdge = 300
+    let skinBase = (r: 215.0, g: 170.0, b: 145.0)
+    let hair = (r: 35.0, g: 30.0, b: 28.0)
+    let textured = syntheticImage(width: width, height: height) { x, y in
+        guard x < hairEdge else { return byteTriple(hair) }
+        let bump = (x / 2 + y / 2) % 2 == 0 ? 14.0 : -14.0
+        return byteTriple((skinBase.r + bump, skinBase.g + bump, skinBase.b + bump))
+    }
+    let face = CGRect(x: 40, y: 40, width: 240, height: 190)
+    let skin = CameraRetouch.skinMask(for: textured, faces: [face])
+    let smoothedFull = CameraRetouch.smoothedSkin(textured, amount: 1, skinMask: skin, faces: [face])
+    let smoothedHalf = CameraRetouch.smoothedSkin(textured, amount: 0.5, skinMask: skin, faces: [face])
+    let legacySmoothed = legacySmoothedSkin(textured, amount: 1)
+    guard let before = snapshot(textured, context: context),
+          let full = snapshot(smoothedFull, context: context),
+          let half = snapshot(smoothedHalf, context: context),
+          let legacyFull = snapshot(legacySmoothed, context: context) else {
+        expect(false, "smoothing check renders every version")
+        return
+    }
+    let interiorX = 100..<220
+    let interiorY = 90..<180
+    let textureBefore = lumaDeviation(before, x: interiorX, y: interiorY)
+    let textureFull = lumaDeviation(full, x: interiorX, y: interiorY)
+    let textureHalf = lumaDeviation(half, x: interiorX, y: interiorY)
+    let textureLegacy = lumaDeviation(legacyFull, x: interiorX, y: interiorY)
+
+    let skinLuma = 0.299 * skinBase.r + 0.587 * skinBase.g + 0.114 * skinBase.b
+    let hairLuma = 0.299 * hair.r + 0.587 * hair.g + 0.114 * hair.b
+    func hardEdgeWidth(_ bitmap: Bitmap) -> Double? {
+        // Averaged over 32 rows, which cancels the 2px checker exactly.
+        let columns = (hairEdge - 30)..<(hairEdge + 30)
+        let values = columns.map { x -> Double in
+            let mean = (120..<152).map { bitmap.luma(x, $0) }.reduce(0, +) / 32
+            return (mean - hairLuma) / (skinLuma - hairLuma)
+        }
+        guard let high = crossing(0.9, in: values), let low = crossing(0.1, in: values) else { return nil }
+        return low - high
+    }
+    guard let edgeBefore = hardEdgeWidth(before),
+          let edgeFull = hardEdgeWidth(full),
+          let edgeLegacy = hardEdgeWidth(legacyFull) else {
+        expect(false, "smoothing check finds the hair edge")
+        return
+    }
+    print("  磨皮 skin texture RMS \(formatted(textureBefore)) levels → 0.5: \(formatted(textureHalf)), 1.0: \(formatted(textureFull)) (legacy 1.0: \(formatted(textureLegacy)))")
+    print("  磨皮 hair edge 10–90% width \(formatted(edgeBefore)) px → 1.0: \(formatted(edgeFull)) px (legacy 1.0: \(formatted(edgeLegacy)) px)")
+    expect(textureFull < textureBefore * 0.35, "full smoothing removes most skin texture (\(formatted(textureBefore)) → \(formatted(textureFull)))")
+    expect(textureHalf < textureBefore * 0.7, "half smoothing visibly evens skin (\(formatted(textureHalf)))")
+    expect(edgeFull <= edgeBefore + 2, "smoothing keeps a hard edge within 2px of its original width (\(formatted(edgeFull)) px)")
+
+    // 美白: a skin patch next to a blue shirt, no face box.
+    let skinPatch = (r: 200.0, g: 150.0, b: 120.0)
+    let bluePatch = (r: 60.0, g: 90.0, b: 180.0)
+    let twoPatches = syntheticImage(width: 320, height: 180) { x, _ in byteTriple(x < 160 ? skinPatch : bluePatch) }
+    let whiteningMask = CameraRetouch.skinMask(for: twoPatches, faces: [])
+    guard let patchesBefore = snapshot(twoPatches, context: context),
+          let patchesWhitened = snapshot(CameraRetouch.whitened(twoPatches, amount: 1, skinMask: whiteningMask), context: context),
+          let patchesLegacy = snapshot(legacyWhitened(twoPatches, amount: 1), context: context) else {
+        expect(false, "whitening check renders every version")
+        return
+    }
+    let skinLift = patchesWhitened.luma(60, 90) - patchesBefore.luma(60, 90)
+    let blueLift = patchesWhitened.luma(260, 90) - patchesBefore.luma(260, 90)
+    let legacySkinLift = patchesLegacy.luma(60, 90) - patchesBefore.luma(60, 90)
+    let legacyBlueLift = patchesLegacy.luma(260, 90) - patchesBefore.luma(260, 90)
+    print("  美白 lift at 1.0: skin +\(formatted(skinLift)), blue shirt +\(formatted(blueLift)) levels (legacy: skin +\(formatted(legacySkinLift)), blue +\(formatted(legacyBlueLift)))")
+    expect(skinLift >= 18, "whitening clearly brightens skin (+\(formatted(skinLift)))")
+    expect(skinLift > blueLift * 2.5, "whitening lands on skin, not on everything (\(formatted(skinLift)) vs \(formatted(blueLift)))")
+
+    // 瘦脸: a face-shaped ellipse inscribed in its box, with dark marks where the mouth
+    // corners sit so the check can see whether slimming drags them around.
+    let slimWidth = 480
+    let slimHeight = 360
+    let faceBox = CGRect(x: 170, y: 80, width: 140, height: 180)
+    let backdrop = (r: 40.0, g: 45.0, b: 50.0)
+    let mouthMark = (r: 120.0, g: 60.0, b: 60.0)
+    let mouthY = faceBox.minY + faceBox.height * 0.24
+    let mouthCorners = [faceBox.minX + faceBox.width * 0.32, faceBox.maxX - faceBox.width * 0.32]
+    let faceFrame = syntheticImage(width: slimWidth, height: slimHeight) { x, y in
+        let nx = (Double(x) + 0.5 - faceBox.midX) / (faceBox.width / 2)
+        let ny = (Double(y) + 0.5 - faceBox.midY) / (faceBox.height / 2)
+        guard nx * nx + ny * ny <= 1 else { return byteTriple(backdrop) }
+        let onMouthRow = abs(Double(y) + 0.5 - mouthY) <= 8
+        let onCorner = mouthCorners.contains { abs(Double(x) + 0.5 - $0) <= 2 }
+        return byteTriple(onMouthRow && onCorner ? mouthMark : skinBase)
+    }
+    /// Distance between the two mouth-corner marks, from the centroid of dark-ish pixels
+    /// near each mark on the mouth row. The windows stay well inside the face, so a jaw
+    /// outline moving in cannot drag backdrop pixels into the measurement.
+    func mouthWidth(_ image: CIImage) -> Double? {
+        guard let bitmap = snapshot(image, context: context) else { return nil }
+        let row = Int(mouthY)
+        let threshold = (skinLuma + 0.299 * mouthMark.r + 0.587 * mouthMark.g + 0.114 * mouthMark.b) / 2
+        func centroid(_ columns: Range<Int>) -> Double? {
+            var weight = 0.0
+            var sum = 0.0
+            for x in columns {
+                let depth = max(0, threshold - bitmap.luma(x, row))
+                weight += depth
+                sum += depth * Double(x)
+            }
+            return weight > 0 ? sum / weight : nil
+        }
+        guard let left = centroid(Int(mouthCorners[0] - 10)..<Int(mouthCorners[0] + 10)),
+              let right = centroid(Int(mouthCorners[1] - 10)..<Int(mouthCorners[1] + 10)) else { return nil }
+        return right - left
+    }
+    let faceLuma = skinLuma
+    let backdropLuma = 0.299 * backdrop.r + 0.587 * backdrop.g + 0.114 * backdrop.b
+    func faceWidth(_ image: CIImage, atHeightFraction fraction: Double) -> Double? {
+        guard let bitmap = snapshot(image, context: context) else { return nil }
+        let y = Int(faceBox.minY + faceBox.height * fraction)
+        let values = (0..<slimWidth).map { (bitmap.luma($0, y) - backdropLuma) / (faceLuma - backdropLuma) }
+        guard let left = crossing(0.5, in: values), let right = crossing(0.5, in: values, fromEnd: true) else { return nil }
+        return right - left
+    }
+    let jawFraction = 0.28
+    let eyeFraction = 0.65
+    guard let jawBefore = faceWidth(faceFrame, atHeightFraction: jawFraction),
+          let eyesBefore = faceWidth(faceFrame, atHeightFraction: eyeFraction) else {
+        expect(false, "slimming check measures the face")
+        return
+    }
+    func reduction(_ image: CIImage, _ fraction: Double, _ baseline: Double) -> Double {
+        guard let measured = faceWidth(image, atHeightFraction: fraction) else { return 0 }
+        return (baseline - measured) / baseline * 100
+    }
+    let newHalf = reduction(CameraRetouch.slimmedFace(faceFrame, amount: 0.5, faces: [faceBox]), jawFraction, jawBefore)
+    let newFull = reduction(CameraRetouch.slimmedFace(faceFrame, amount: 1, faces: [faceBox]), jawFraction, jawBefore)
+    let legacyHalf = reduction(legacySlimmed(faceFrame, amount: 0.5, face: faceBox), jawFraction, jawBefore)
+    let legacyFullSlim = reduction(legacySlimmed(faceFrame, amount: 1, face: faceBox), jawFraction, jawBefore)
+    let eyeChange = reduction(CameraRetouch.slimmedFace(faceFrame, amount: 1, faces: [faceBox]), eyeFraction, eyesBefore)
+    guard let mouthBefore = mouthWidth(faceFrame),
+          let mouthAfter = mouthWidth(CameraRetouch.slimmedFace(faceFrame, amount: 1, faces: [faceBox])) else {
+        expect(false, "slimming check finds the mouth corners")
+        return
+    }
+    let mouthChange = (mouthAfter - mouthBefore) / mouthBefore * 100
+    print("  瘦脸 jaw width reduction 0.5 / 1.0: legacy \(formatted(legacyHalf))% / \(formatted(legacyFullSlim))% → \(formatted(newHalf))% / \(formatted(newFull))% (at 1.0 the eye line moves \(formatted(eyeChange))%, the mouth corners \(formatted(mouthChange))%)")
+    expect(newFull >= 7 && newFull <= 16, "full slimming narrows the jaw noticeably but plausibly (\(formatted(newFull))%)")
+    expect(newFull > legacyFullSlim * 1.5, "slimming is clearly stronger than before (\(formatted(legacyFullSlim))% → \(formatted(newFull))%)")
+    expect(newHalf > 2 && newHalf < newFull, "half slimming sits in between (\(formatted(newHalf))%)")
+    expect(abs(eyeChange) < newFull / 2, "slimming works on the jaw, not the whole face (eye line \(formatted(eyeChange))%)")
+    // A squeezed or stretched mouth is what gives a face filter away.
+    expect(abs(mouthChange) < 3, "slimming leaves the mouth its own width (\(formatted(mouthChange))%)")
+}
+
+// MARK: - The code these checks compare against
+
+/// The matte before the rework: Vision's mask stretched to the frame plus a 2px blur.
+private func legacyUpsampledMask(_ lowRes: CIImage, extent: CGRect) -> CIImage {
+    lowRes
+        .transformed(by: CGAffineTransform(
+            scaleX: extent.width / max(1, lowRes.extent.width),
+            y: extent.height / max(1, lowRes.extent.height)
+        ))
+        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: 2])
+        .cropped(to: extent)
+}
+
+private func legacySmoothedSkin(_ image: CIImage, amount: Double) -> CIImage {
+    let extent = image.extent
+    let radius = max(1, min(extent.width, extent.height) * 0.012) * (0.5 + amount)
+    let blurred = image
+        .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: radius])
+        .cropped(to: extent)
+    let blended = blurred
+        .applyingFilter("CIColorMatrix", parameters: ["inputAVector": CIVector(x: 0, y: 0, z: 0, w: 0.15 + 0.7 * amount)])
+        .applyingFilter("CISourceOverCompositing", parameters: [kCIInputBackgroundImageKey: image])
+        .cropped(to: extent)
+    return blended
+        .applyingFilter("CIUnsharpMask", parameters: [kCIInputRadiusKey: radius * 0.6, kCIInputIntensityKey: 0.25 * amount])
+        .cropped(to: extent)
+}
+
+private func legacyWhitened(_ image: CIImage, amount: Double) -> CIImage {
+    image
+        .applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: 0.35 * amount])
+        .applyingFilter(
+            "CIColorControls",
+            parameters: [
+                kCIInputBrightnessKey: 0.05 * amount,
+                kCIInputSaturationKey: 1 - 0.12 * amount,
+                kCIInputContrastKey: 1 - 0.05 * amount
+            ]
+        )
+        .applyingFilter("CIHighlightShadowAdjust", parameters: ["inputShadowAmount": 0.35 * amount, "inputHighlightAmount": 1])
+        .cropped(to: image.extent)
+}
+
+private func legacySlimmed(_ image: CIImage, amount: Double, face: CGRect) -> CIImage {
+    let radius = max(8, face.width * 0.55)
+    let centerY = face.midY - face.height * 0.12
+    var result = image
+    for centerX in [face.minX + face.width * 0.06, face.maxX - face.width * 0.06] {
+        result = result.applyingFilter(
+            "CIBumpDistortion",
+            parameters: [
+                kCIInputCenterKey: CIVector(x: centerX, y: centerY),
+                kCIInputRadiusKey: radius,
+                kCIInputScaleKey: -0.28 * amount
+            ]
+        )
+    }
+    return result.cropped(to: image.extent)
+}
+
+// MARK: - Measurement helpers
+
+/// An 8-bit RGBA snapshot addressed in Core Image coordinates (origin bottom-left).
+private struct Bitmap {
+    let width: Int
+    let height: Int
+    let bytes: [UInt8]
+
+    func pixel(_ x: Int, _ y: Int) -> (r: Double, g: Double, b: Double) {
+        let column = min(max(0, x), width - 1)
+        let row = height - 1 - min(max(0, y), height - 1)
+        let offset = (row * width + column) * 4
+        return (Double(bytes[offset]), Double(bytes[offset + 1]), Double(bytes[offset + 2]))
+    }
+
+    /// Red channel as 0…1 — for masks.
+    func value(_ x: Int, _ y: Int) -> Double {
+        pixel(x, y).r / 255
+    }
+
+    func luma(_ x: Int, _ y: Int) -> Double {
+        let p = pixel(x, y)
+        return 0.299 * p.r + 0.587 * p.g + 0.114 * p.b
+    }
+}
+
+/// `linear` reads coverage values back unchanged (for masks); otherwise sRGB.
+private func snapshot(_ image: CIImage, context: CIContext, linear: Bool = false) -> Bitmap? {
+    guard let space = CGColorSpace(name: linear ? CGColorSpace.linearSRGB : CGColorSpace.sRGB),
+          let cgImage = context.createCGImage(image, from: image.extent.integral, format: .RGBA8, colorSpace: space) else {
+        return nil
+    }
+    return bitmap(of: cgImage, space: space)
+}
+
+private func bitmap(of image: CGImage) -> Bitmap? {
+    bitmap(of: image, space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB())
+}
+
+private func bitmap(of image: CGImage, space: CGColorSpace) -> Bitmap? {
+    let width = image.width
+    let height = image.height
+    var bytes = [UInt8](repeating: 0, count: width * height * 4)
+    let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+        guard let context = CGContext(
+            data: buffer.baseAddress,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return true
+    }
+    return drawn ? Bitmap(width: width, height: height, bytes: bytes) : nil
+}
+
+/// An opaque sRGB image; `pixel` is called with Core Image coordinates (y up).
+private func syntheticImage(width: Int, height: Int, pixel: (Int, Int) -> (UInt8, UInt8, UInt8)) -> CIImage {
+    var bytes = [UInt8](repeating: 255, count: width * height * 4)
+    for row in 0..<height {
+        for x in 0..<width {
+            let (r, g, b) = pixel(x, height - 1 - row)
+            let offset = (row * width + x) * 4
+            bytes[offset] = r
+            bytes[offset + 1] = g
+            bytes[offset + 2] = b
+        }
+    }
+    guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+          let provider = CGDataProvider(data: Data(bytes) as CFData),
+          let image = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 32,
+              bytesPerRow: width * 4,
+              space: space,
+              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: false,
+              intent: .defaultIntent
+          ) else {
+        return CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    return CIImage(cgImage: image)
+}
+
+/// A coverage mask, tagged as non-colour data so Core Image never linearises it.
+private func syntheticMask(width: Int, height: Int, value: (Int, Int) -> Double) -> CIImage {
+    var bytes = [UInt8](repeating: 0, count: width * height)
+    for row in 0..<height {
+        for x in 0..<width {
+            bytes[row * width + x] = UInt8((min(max(value(x, height - 1 - row), 0), 1) * 255).rounded())
+        }
+    }
+    guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+          let image = CGImage(
+              width: width,
+              height: height,
+              bitsPerComponent: 8,
+              bitsPerPixel: 8,
+              bytesPerRow: width,
+              space: CGColorSpaceCreateDeviceGray(),
+              bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue),
+              provider: provider,
+              decode: nil,
+              shouldInterpolate: false,
+              intent: .defaultIntent
+          ) else {
+        return CIImage(color: .black).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    }
+    return CIImage(cgImage: image, options: [.colorSpace: NSNull()])
+}
+
+private func mixed(
+    _ foreground: (r: Double, g: Double, b: Double),
+    _ background: (r: Double, g: Double, b: Double),
+    coverage: Double
+) -> (UInt8, UInt8, UInt8) {
+    byteTriple((
+        foreground.r * coverage + background.r * (1 - coverage),
+        foreground.g * coverage + background.g * (1 - coverage),
+        foreground.b * coverage + background.b * (1 - coverage)
+    ))
+}
+
+private func byteTriple(_ color: (r: Double, g: Double, b: Double)) -> (UInt8, UInt8, UInt8) {
+    func byte(_ value: Double) -> UInt8 { UInt8(min(max(value, 0), 255).rounded()) }
+    return (byte(color.r), byte(color.g), byte(color.b))
+}
+
+/// Sub-pixel position where `values` first passes through `level` (or last, scanning
+/// from the end).
+private func crossing(_ level: Double, in values: [Double], fromEnd: Bool = false) -> Double? {
+    let indices = Array(1..<values.count)
+    for index in (fromEnd ? indices.reversed() : indices) {
+        let previous = values[index - 1]
+        let current = values[index]
+        guard (previous - level) * (current - level) <= 0, previous != current else { continue }
+        return Double(index - 1) + (previous - level) / (previous - current)
+    }
+    return nil
+}
+
+/// 10–90% width of a falling edge, and how far its 50% point sits from `trueEdge`
+/// (pixel index `i` covers `[i, i + 1)`, so its centre is `i + 0.5`).
+private func edgeTransition(_ values: [Double], trueEdge: Double) -> (width: Double, offset: Double)? {
+    guard let high = crossing(0.9, in: values),
+          let low = crossing(0.1, in: values),
+          let middle = crossing(0.5, in: values) else { return nil }
+    return (low - high, middle + 0.5 - trueEdge)
+}
+
+private func lumaDeviation(_ bitmap: Bitmap, x: Range<Int>, y: Range<Int>) -> Double {
+    var values: [Double] = []
+    for row in y {
+        for column in x {
+            values.append(bitmap.luma(column, row))
+        }
+    }
+    return standardDeviation(values)
+}
+
+private func standardDeviation(_ values: [Double]) -> Double {
+    guard values.count > 1 else { return 0 }
+    let mean = values.reduce(0, +) / Double(values.count)
+    let variance = values.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(values.count)
+    return variance.squareRoot()
+}
+
+private func formatted(_ value: Double) -> String {
+    String(format: "%.1f", value)
+}
+
+private func fillChecker(
+    _ pixelBuffer: CVPixelBuffer,
+    x originX: Int,
+    y originY: Int,
+    width blockWidth: Int,
+    height blockHeight: Int,
+    base: (r: Int, g: Int, b: Int),
+    amplitude: Int
+) {
+    CVPixelBufferLockBaseAddress(pixelBuffer, [])
+    defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, []) }
+    guard let baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer) else { return }
+    let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+    func byte(_ value: Int) -> UInt8 { UInt8(min(max(value, 0), 255)) }
+    for y in originY..<(originY + blockHeight) {
+        let row = baseAddress.advanced(by: y * bytesPerRow).assumingMemoryBound(to: UInt8.self)
+        for x in originX..<(originX + blockWidth) {
+            let bump = (x / 2 + y / 2) % 2 == 0 ? amplitude : -amplitude
+            let offset = x * 4
+            row[offset] = byte(base.b + bump)
+            row[offset + 1] = byte(base.g + bump)
+            row[offset + 2] = byte(base.r + bump)
+            row[offset + 3] = 255
+        }
+    }
 }
 
 private func fillBlock(

@@ -10,6 +10,7 @@ import os
 enum CaptureServiceError: LocalizedError {
     case noDisplay
     case failedToAddRecordingOutput
+    case finishTimedOut
     case notRecording
 
     var errorDescription: String? {
@@ -18,6 +19,8 @@ enum CaptureServiceError: LocalizedError {
             tr("没有找到可录制的显示器。", "No display available to record.")
         case .failedToAddRecordingOutput:
             tr("无法创建屏幕录制输出。", "Could not create the screen recording output.")
+        case .finishTimedOut:
+            tr("等待系统确认录屏文件写入完成时超时。", "Timed out waiting for the screen recording to finish writing.")
         case .notRecording:
             tr("当前没有正在进行的屏幕录制。", "No screen recording is running.")
         }
@@ -33,14 +36,10 @@ final class CaptureService: NSObject, ObservableObject {
     private var recordingOutput: SCRecordingOutput?
     private let frameOutput = LatestScreenFrameOutput()
     private let frameOutputQueue = DispatchQueue(label: "com.local.JianLu.capture.latestFrame")
-    private let delegateProxy = CaptureServiceDelegateProxy()
+    fileprivate private(set) var delegateProxy: CaptureServiceDelegateProxy?
+    private var recordingResult: Result<Void, Error>?
     private var stopContinuation: CheckedContinuation<Void, Error>?
     private let logger = Logger(subsystem: "com.local.JianLu", category: "Capture")
-
-    override init() {
-        super.init()
-        delegateProxy.owner = self
-    }
 
     func startDisplayRecording(
         includeAppWindows: Bool,
@@ -54,7 +53,7 @@ final class CaptureService: NSObject, ObservableObject {
         var createdStream: SCStream?
         do {
             let content = try await SCShareableContent.current
-            guard let display = display(in: content, matching: region) else {
+            guard let display = DisplayGeometry.display(in: content, matching: region) else {
                 throw CaptureServiceError.noDisplay
             }
 
@@ -87,6 +86,9 @@ final class CaptureService: NSObject, ObservableObject {
             recordingConfiguration.outputFileType = .mov
             recordingConfiguration.videoCodecType = .hevc
 
+            let delegateProxy = CaptureServiceDelegateProxy(owner: self)
+            self.delegateProxy = delegateProxy
+            recordingResult = nil
             let recordingOutput = SCRecordingOutput(configuration: recordingConfiguration, delegate: delegateProxy)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: delegateProxy)
             createdStream = stream
@@ -101,7 +103,8 @@ final class CaptureService: NSObject, ObservableObject {
             self.recordingOutput = recordingOutput
             frameOutput.reset()
             try await stream.startCapture()
-            isRecording = true
+            try recordingResult?.get()
+            isRecording = recordingResult == nil
             lastErrorMessage = nil
             return outputURL
         } catch {
@@ -109,13 +112,6 @@ final class CaptureService: NSObject, ObservableObject {
             lastErrorMessage = error.localizedDescription
             throw error
         }
-    }
-
-    private func display(in content: SCShareableContent, matching region: RecordingRegion?) -> SCDisplay? {
-        guard let region else {
-            return content.displays.first
-        }
-        return content.displays.first { $0.displayID == region.displayID } ?? content.displays.first
     }
 
     private func sourceRect(for region: RecordingRegion?, display: SCDisplay) -> CGRect {
@@ -157,19 +153,38 @@ final class CaptureService: NSObject, ObservableObject {
             cleanupAfterStop()
         }
 
+        // startCapture() can return before the file has any playable sample.
+        // Stopping then fails with "failed to process first sample buffer".
+        if let recordingOutput {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while recordingResult == nil, !(recordingOutput.recordedDuration.seconds > 0), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+        }
+
+        // An output can finish before the user presses Stop. Its delegate will not
+        // send the same result a second time.
+        if let recordingResult {
+            Task { try? await stream.stopCapture() }
+            try recordingResult.get()
+            return
+        }
+
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            guard self.stream === stream else { return }
+            completeStop(with: .failure(CaptureServiceError.finishTimedOut))
+        }
+        defer { timeout.cancel() }
+
         try await withCheckedThrowingContinuation { continuation in
             stopContinuation = continuation
-            Task { @MainActor in
+            Task {
                 do {
                     try await stream.stopCapture()
                 } catch {
+                    guard self.stream === stream else { return }
                     completeStop(with: .failure(error))
-                }
-            }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                if stopContinuation != nil {
-                    completeStop(with: .success(()))
                 }
             }
         }
@@ -195,6 +210,8 @@ final class CaptureService: NSObject, ObservableObject {
     private func cleanupAfterStop() {
         stream = nil
         recordingOutput = nil
+        delegateProxy = nil
+        recordingResult = nil
         frameOutput.reset()
         stopContinuation = nil
         isRecording = false
@@ -207,44 +224,26 @@ final class CaptureService: NSObject, ObservableObject {
         }
         self.stream = nil
         recordingOutput = nil
+        delegateProxy = nil
+        recordingResult = nil
         frameOutput.reset()
         stopContinuation = nil
         try? FileManager.default.removeItem(at: outputURL)
     }
 
-    fileprivate func handleFailure(_ error: Error) {
-        if stopContinuation != nil {
-            completeStop(with: .failure(error))
-            return
-        }
-
-        lastErrorMessage = error.localizedDescription
+    fileprivate func recordingEnded(_ result: Result<Void, Error>) {
+        guard recordingResult == nil else { return }
+        recordingResult = result
         isRecording = false
-    }
-
-    fileprivate func handleStarted() {
-        lastErrorMessage = nil
-    }
-
-    fileprivate func handleFinished() {
-        if stopContinuation != nil {
-            completeStop(with: .success(()))
-            return
-        }
-
-        isRecording = false
+        if case .failure(let error) = result { lastErrorMessage = error.localizedDescription }
+        completeStop(with: result)
     }
 
     private func completeStop(with result: Result<Void, Error>) {
         guard let continuation = stopContinuation else { return }
         stopContinuation = nil
 
-        switch result {
-        case .success:
-            continuation.resume()
-        case .failure(let error):
-            continuation.resume(throwing: error)
-        }
+        continuation.resume(with: result)
     }
 }
 
@@ -332,30 +331,31 @@ private extension NSScreen {
     }
 }
 
-private final class CaptureServiceDelegateProxy: NSObject, SCRecordingOutputDelegate, SCStreamDelegate {
-    weak var owner: CaptureService?
+fileprivate final class CaptureServiceDelegateProxy: NSObject, SCRecordingOutputDelegate, SCStreamDelegate, @unchecked Sendable {
+    private weak var owner: CaptureService?
 
-    nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor [weak owner] in
-            owner?.handleStarted()
-        }
+    init(owner: CaptureService) {
+        self.owner = owner
     }
 
+    nonisolated func recordingOutputDidStartRecording(_ recordingOutput: SCRecordingOutput) {}
+
     nonisolated func recordingOutput(_ recordingOutput: SCRecordingOutput, didFailWithError error: Error) {
-        Task { @MainActor [weak owner] in
-            owner?.handleFailure(error)
-        }
+        finish(.failure(error))
     }
 
     nonisolated func recordingOutputDidFinishRecording(_ recordingOutput: SCRecordingOutput) {
-        Task { @MainActor [weak owner] in
-            owner?.handleFinished()
-        }
+        finish(.success(()))
     }
 
     nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Task { @MainActor [weak owner] in
-            owner?.handleFailure(error)
+        finish(.failure(error))
+    }
+
+    private func finish(_ result: Result<Void, Error>) {
+        Task { @MainActor in
+            guard let owner, owner.delegateProxy === self else { return }
+            owner.recordingEnded(result)
         }
     }
 }

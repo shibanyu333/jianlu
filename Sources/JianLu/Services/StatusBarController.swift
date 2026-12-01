@@ -14,6 +14,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
         statusItem.button?.image = NSImage(systemSymbolName: "record.circle", accessibilityDescription: "简录")
         statusItem.button?.imagePosition = .imageOnly
+        menu.autoenablesItems = false
         menu.delegate = self
         statusItem.menu = menu
         rebuildMenu()
@@ -35,8 +36,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
             menu.addItem(.separator())
         }
 
-        let recordingTitle = appState?.isRecording == true ? tr("停止录制", "Stop recording") : tr("选择区域", "Select area")
-        menu.addItem(NSMenuItem(title: recordingTitle, action: #selector(toggleRecording), keyEquivalent: ""))
+        let canStop = appState?.activeCaptureMode != nil
+        let isStopping = appState?.isStoppingRecording == true || appState?.stopRequestedDuringStartup == true
+        let recordingTitle = isStopping ? tr("正在停止…", "Stopping…") : (canStop ? tr("停止录制", "Stop recording") : tr("选择区域", "Select area"))
+        let recordingItem = NSMenuItem(title: recordingTitle, action: canStop ? #selector(stopRecording) : #selector(toggleRecording), keyEquivalent: "")
+        recordingItem.isEnabled = !isStopping
+        menu.addItem(recordingItem)
+        menu.addItem(NSMenuItem(title: tr("摄像头录制…", "Camera recording…"), action: #selector(openCameraStudio), keyEquivalent: ""))
 
         let pauseTitle = appState?.isPaused == true ? tr("继续录制", "Resume") : tr("暂停录制", "Pause")
         let pauseItem = NSMenuItem(title: pauseTitle, action: #selector(togglePause), keyEquivalent: "")
@@ -64,6 +70,15 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     @objc private func toggleRecording() {
         appState?.toggleRecordingIntent()
+    }
+
+    @objc private func stopRecording() {
+        guard let appState, appState.activeCaptureMode != nil else { return }
+        appState.toggleRecordingIntent()
+    }
+
+    @objc private func openCameraStudio() {
+        appState?.openCameraStudioIntent()
     }
 
     @objc private func togglePause() {
